@@ -6,19 +6,29 @@
 #include "access/genam.h"
 #include "access/generic_xlog.h"
 #include "access/parallel.h"
+#include "common/pg_prng.h"
 #include "lib/pairingheap.h"
 #include "nodes/execnodes.h"
 #include "port.h"				/* for random() */
+#include "storage/condition_variable.h"
 #include "utils/sampling.h"
 #include "utils/tuplesort.h"
 #include "vector.h"
+
+#if PG_VERSION_NUM >= 170000
+#define IVFFLAT_USE_READ_STREAM
+#endif
+
+#ifdef IVFFLAT_USE_READ_STREAM
+#include "storage/read_stream.h"
+#endif
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
 
-#if PG_VERSION_NUM >= 150000
-#include "common/pg_prng.h"
+#if PG_VERSION_NUM < 190000
+#include "storage/shmem.h"		/* for add_size()/mul_size() in some versions */
 #endif
 
 #ifdef IVFFLAT_BENCH
@@ -37,6 +47,7 @@ typedef Pointer Item;
 #define IVFFLAT_KMEANS_DISTANCE_PROC 3
 #define IVFFLAT_KMEANS_NORM_PROC 4
 #define IVFFLAT_TYPE_INFO_PROC 5
+#define IVFFLAT_NPROCS 5
 
 #define IVFFLAT_VERSION	1
 #define IVFFLAT_MAGIC_NUMBER 0x14FF1A7
@@ -50,7 +61,7 @@ typedef Pointer Item;
 #define IVFFLAT_DEFAULT_LISTS	100
 #define IVFFLAT_MIN_LISTS		1
 #define IVFFLAT_MAX_LISTS		32768
-#define IVFFLAT_DEFAULT_PROBES	1
+#define IVFFLAT_DEFAULT_PROBES	-1
 
 /* Build phases */
 /* PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE is 1 */
@@ -58,7 +69,7 @@ typedef Pointer Item;
 #define PROGRESS_IVFFLAT_PHASE_ASSIGN	3
 #define PROGRESS_IVFFLAT_PHASE_LOAD		4
 
-#define IVFFLAT_LIST_SIZE(size)	(offsetof(IvfflatListData, center) + size)
+#define IVFFLAT_LIST_SIZE(size)	add_size(offsetof(IvfflatListData, center), size)
 
 #define IvfflatPageGetOpaque(page)	((IvfflatPageOpaque) PageGetSpecialPointer(page))
 #define IvfflatPageGetMeta(page)	((IvfflatMetaPageData *) PageGetContents(page))
@@ -78,14 +89,14 @@ typedef Pointer Item;
 #define IvfflatBench(name, code) (code)
 #endif
 
-#if PG_VERSION_NUM >= 150000
-#define RandomDouble() pg_prng_double(&pg_global_prng_state)
-#define RandomInt() pg_prng_uint32(&pg_global_prng_state)
-#define SeedRandom(seed) pg_prng_seed(&pg_global_prng_state, seed)
+#if PG_VERSION_NUM >= 190000
+#define palloc_array_checked(type, count) palloc_array(type, count)
+#define palloc0_array_checked(type, count) palloc0_array(type, count)
+#define repalloc_array_checked(pointer, type, count) repalloc_array(pointer, type, count)
 #else
-#define RandomDouble() (((double) random()) / MAX_RANDOM_VALUE)
-#define RandomInt() random()
-#define SeedRandom(seed) srandom(seed)
+#define palloc_array_checked(type, count) ((type *) palloc(mul_size(sizeof(type), count)))
+#define palloc0_array_checked(type, count) ((type *) palloc0(mul_size(sizeof(type), count)))
+#define repalloc_array_checked(pointer, type, count) ((type *) repalloc(pointer, mul_size(sizeof(type), count)))
 #endif
 
 /* Variables */
@@ -99,13 +110,13 @@ typedef enum IvfflatIterativeScanMode
 	IVFFLAT_ITERATIVE_SCAN_RELAXED
 }			IvfflatIterativeScanMode;
 
+/* Ensure items is aligned */
 typedef struct VectorArrayData
 {
 	int			length;
-	int			maxlen;
-	int			dim;
+	int			capacity;
 	Size		itemsize;
-	char	   *items;
+	char		items[FLEXIBLE_ARRAY_MEMBER];
 }			VectorArrayData;
 
 typedef VectorArrayData * VectorArray;
@@ -137,6 +148,11 @@ typedef struct IvfflatShared
 	Oid			indexrelid;
 	bool		isconcurrent;
 	int			scantuplesortstates;
+#if PG_VERSION_NUM >= 180000
+	int64		queryid;
+#else
+	uint64		queryid;
+#endif
 
 	/* Worker progress */
 	ConditionVariable workersdonecv;
@@ -148,6 +164,7 @@ typedef struct IvfflatShared
 	int			nparticipantsdone;
 	double		reltuples;
 	double		indtuples;
+	bool		brokenhotchain;
 
 #ifdef IVFFLAT_KMEANS_DEBUG
 	double		inertia;
@@ -164,16 +181,20 @@ typedef struct IvfflatLeader
 	IvfflatShared *ivfshared;
 	Sharedsort *sharedsort;
 	Snapshot	snapshot;
-	char	   *ivfcenters;
+	VectorArray ivfcenters;
+	WalUsage   *walusage;
+	BufferUsage *bufferusage;
 }			IvfflatLeader;
 
 typedef struct IvfflatTypeInfo
 {
+	const char *typeName;
 	int			maxDimensions;
+	Datum		(*dimensions) (PG_FUNCTION_ARGS);
 	Datum		(*normalize) (PG_FUNCTION_ARGS);
 	Size		(*itemSize) (int dimensions);
 	void		(*updateCenter) (Pointer v, int dimensions, float *x);
-	void		(*sumCenter) (Pointer v, float *x);
+	void		(*sumCenter) (Pointer v, int dimensions, float *x);
 }			IvfflatTypeInfo;
 
 typedef struct IvfflatBuildState
@@ -202,7 +223,7 @@ typedef struct IvfflatBuildState
 	/* Variables */
 	VectorArray samples;
 	VectorArray centers;
-	ListInfo   *listInfo;
+	Size		itemsize;
 
 #ifdef IVFFLAT_KMEANS_DEBUG
 	double		inertia;
@@ -213,7 +234,8 @@ typedef struct IvfflatBuildState
 	/* Sampling */
 	BlockSamplerData bs;
 	ReservoirStateData rstate;
-	int			rowstoskip;
+	double		samplerows;
+	double		rowstoskip;
 
 	/* Sorting */
 	Tuplesortstate *sortstate;
@@ -221,6 +243,7 @@ typedef struct IvfflatBuildState
 	TupleTableSlot *slot;
 
 	/* Memory */
+	Size		memoryUsed;
 	MemoryContext tmpCtx;
 
 	/* Parallel builds */
@@ -259,8 +282,22 @@ typedef struct IvfflatScanList
 {
 	pairingheap_node ph_node;
 	BlockNumber startPage;
+	BlockNumber lastContiguousPage;
 	double		distance;
 }			IvfflatScanList;
+
+typedef struct IvfflatBinaryNode
+{
+	ItemPointerData heaptid;
+	double		distance;
+}			IvfflatBinaryNode;
+
+typedef struct IvfflatBinaryHeap
+{
+	IvfflatBinaryNode *nodes;
+	int			length;
+	int			capacity;
+}			IvfflatBinaryHeap;
 
 typedef struct IvfflatScanOpaqueData
 {
@@ -272,52 +309,95 @@ typedef struct IvfflatScanOpaqueData
 	Datum		value;
 	MemoryContext tmpCtx;
 
-	/* Sorting */
-	Tuplesortstate *sortstate;
-	TupleDesc	tupdesc;
-	TupleTableSlot *vslot;
-	TupleTableSlot *mslot;
-	BufferAccessStrategy bas;
-
 	/* Support functions */
 	FmgrInfo   *procinfo;
 	FmgrInfo   *normprocinfo;
 	Oid			collation;
 	Datum		(*distfunc) (FmgrInfo *flinfo, Oid collation, Datum arg1, Datum arg2);
 
+	/* Stream */
+#ifdef IVFFLAT_USE_READ_STREAM
+	ReadStream *stream;
+	BlockNumber searchPage;
+	BlockNumber lastContiguousPage;
+#endif
+
 	/* Lists */
-	pairingheap *listQueue;
-	BlockNumber *listPages;
-	int			listIndex;
 	IvfflatScanList *lists;
+	int			listsCount;
+	int			listsVisited;
+	pairingheap *listsHeap;
+
+	/* Items */
+	bool		useHeap;
+	int			maxHeapItems;
+	IvfflatBinaryHeap itemsHeap;
+	Tuplesortstate *sortstate;
+	TupleDesc	tupdesc;
+	TupleTableSlot *vslot;
+	TupleTableSlot *mslot;
 }			IvfflatScanOpaqueData;
 
 typedef IvfflatScanOpaqueData * IvfflatScanOpaque;
 
-#define VECTOR_ARRAY_SIZE(_length, _size) (sizeof(VectorArrayData) + (_length) * MAXALIGN(_size))
+#define VECTOR_ARRAY_SIZE(_length, _size) add_size(offsetof(VectorArrayData, items), mul_size(_length, MAXALIGN(_size)))
 
 /* Use functions instead of macros to avoid double evaluation */
 
 static inline Pointer
 VectorArrayGet(VectorArray arr, int offset)
 {
+	/* Safety check */
+	if (offset < 0 || offset >= arr->length)
+		elog(ERROR, "index out of bounds");
+
 	return ((char *) arr->items) + (offset * arr->itemsize);
+}
+
+static inline void
+VectorArraySetUncheckedLength(VectorArray arr, int offset, Pointer val)
+{
+	Size		size = VARSIZE_ANY(val);
+
+	/* Safety check */
+	if (offset < 0 || offset >= arr->capacity)
+		elog(ERROR, "index out of bounds");
+
+	/* Safety check */
+	if (size > arr->itemsize)
+		elog(ERROR, "item too large");
+
+	memcpy(((char *) arr->items) + (offset * arr->itemsize), val, size);
 }
 
 static inline void
 VectorArraySet(VectorArray arr, int offset, Pointer val)
 {
-	memcpy(VectorArrayGet(arr, offset), val, VARSIZE_ANY(val));
+	/* Safety check */
+	if (offset >= arr->length)
+		elog(ERROR, "index out of bounds");
+
+	VectorArraySetUncheckedLength(arr, offset, val);
+}
+
+static inline void
+VectorArrayAdd(VectorArray arr, Pointer val)
+{
+	VectorArraySetUncheckedLength(arr, arr->length, val);
+	arr->length++;
 }
 
 /* Methods */
-VectorArray VectorArrayInit(int maxlen, int dimensions, Size itemsize);
+VectorArray VectorArrayInit(int capacity, Size itemsize);
 void		VectorArrayFree(VectorArray arr);
-void		IvfflatKmeans(Relation index, VectorArray samples, VectorArray centers, const IvfflatTypeInfo * typeInfo);
+void		IvfflatKmeans(Relation index, VectorArray samples, VectorArray centers, int dimensions, const IvfflatTypeInfo * typeInfo, Size memoryUsed);
 FmgrInfo   *IvfflatOptionalProcInfo(Relation index, uint16 procnum);
 Datum		IvfflatNormValue(const IvfflatTypeInfo * typeInfo, Oid collation, Datum value);
 bool		IvfflatCheckNorm(FmgrInfo *procinfo, Oid collation, Datum value);
+void		IvfflatNormVectors(const IvfflatTypeInfo * typeInfo, Oid collation, VectorArray arr, int dimensions, MemoryContext tmpCtx);
+void		IvfflatCheckMemoryUsage(Size totalSize);
 int			IvfflatGetLists(Relation index);
+int			IvfflatGetProbes(int lists);
 void		IvfflatGetMetaPageInfo(Relation index, int *lists, int *dimensions);
 void		IvfflatUpdateList(Relation index, ListInfo listInfo, BlockNumber insertPage, BlockNumber originalInsertPage, BlockNumber startPage, ForkNumber forkNum);
 void		IvfflatCommitBuffer(Buffer buf, GenericXLogState *state);
@@ -326,18 +406,14 @@ Buffer		IvfflatNewBuffer(Relation index, ForkNumber forkNum);
 void		IvfflatInitPage(Buffer buf, Page page);
 void		IvfflatInitRegisterPage(Relation index, Buffer *buf, Page *page, GenericXLogState **state);
 void		IvfflatInit(void);
+void		IvfflatCheckDim(int expected, const IvfflatTypeInfo * typeInfo, Oid collation, Datum value);
 const		IvfflatTypeInfo *IvfflatGetTypeInfo(Relation index);
 PGDLLEXPORT void IvfflatParallelBuildMain(dsm_segment *seg, shm_toc *toc);
 
 /* Index access methods */
 IndexBuildResult *ivfflatbuild(Relation heap, Relation index, IndexInfo *indexInfo);
 void		ivfflatbuildempty(Relation index);
-bool		ivfflatinsert(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid, Relation heap, IndexUniqueCheck checkUnique
-#if PG_VERSION_NUM >= 140000
-						  ,bool indexUnchanged
-#endif
-						  ,IndexInfo *indexInfo
-);
+bool		ivfflatinsert(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid, Relation heap, IndexUniqueCheck checkUnique, bool indexUnchanged, IndexInfo *indexInfo);
 IndexBulkDeleteResult *ivfflatbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats, IndexBulkDeleteCallback callback, void *callback_state);
 IndexBulkDeleteResult *ivfflatvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats);
 IndexScanDesc ivfflatbeginscan(Relation index, int nkeys, int norderbys);

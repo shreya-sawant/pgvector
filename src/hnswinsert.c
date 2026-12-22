@@ -2,10 +2,13 @@
 
 #include "access/genam.h"
 #include "access/generic_xlog.h"
+#include "access/htup_details.h"
 #include "hnsw.h"
 #include "nodes/execnodes.h"
 #include "storage/bufmgr.h"
+#include "storage/freespace.h"
 #include "storage/lmgr.h"
+#include "storage/lwlock.h"
 #include "utils/datum.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -13,6 +16,8 @@
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
+
+#define HNSW_MAX_FSM_TRIES 3
 
 /*
  * Get the insert page
@@ -41,7 +46,7 @@ GetInsertPage(Relation index)
  * Check for a free offset
  */
 static bool
-HnswFreeOffset(Relation index, Buffer buf, Page page, HnswElement element, Size etupSize, Size ntupSize, Buffer *nbuf, Page *npage, OffsetNumber *freeOffno, OffsetNumber *freeNeighborOffno, BlockNumber *newInsertPage, uint8 *tupleVersion)
+HnswFreeOffset(Relation index, Buffer buf, Page page, HnswElement element, Size etupSize, Size ntupSize, Buffer *nbuf, Page *npage, OffsetNumber *freeOffno, OffsetNumber *freeNeighborOffno, BlockNumber *newInsertPage, uint8 *tupleVersion, bool useFsm)
 {
 	OffsetNumber offno;
 	OffsetNumber maxoffno = PageGetMaxOffsetNumber(page);
@@ -64,7 +69,7 @@ HnswFreeOffset(Relation index, Buffer buf, Page page, HnswElement element, Size 
 			Size		pageFree;
 			Size		npageFree;
 
-			if (!BlockNumberIsValid(*newInsertPage))
+			if (!BlockNumberIsValid(*newInsertPage) && !useFsm)
 				*newInsertPage = elementPage;
 
 			if (neighborPage == elementPage)
@@ -141,7 +146,7 @@ HnswInsertAppendPage(Relation index, Buffer *nbuf, Page *npage, GenericXLogState
  * Add to element and neighbor pages
  */
 static void
-AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, BlockNumber *updatedInsertPage, bool building)
+AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber *updatedInsertPage, bool building)
 {
 	Buffer		buf;
 	Page		page;
@@ -152,7 +157,8 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 	Size		maxSize;
 	Size		minCombinedSize;
 	HnswElementTuple etup;
-	BlockNumber currentPage = insertPage;
+	BlockNumber insertPage = InvalidBlockNumber;
+	BlockNumber currentPage = InvalidBlockNumber;
 	HnswNeighborTuple ntup;
 	Buffer		nbuf;
 	Page		npage;
@@ -161,6 +167,11 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 	BlockNumber newInsertPage = InvalidBlockNumber;
 	uint8		tupleVersion;
 	char	   *base = NULL;
+	bool		useFsm = !building && HnswGetTypeInfo(index)->useFsm;
+	bool		tryFsm = useFsm;
+	int			fsmTries = 0;
+	bool		fsmPage;
+	BlockNumber fsmHistory[HNSW_MAX_FSM_TRIES];
 
 	/* Calculate sizes */
 	etupSize = HNSW_ELEMENT_TUPLE_SIZE(VARSIZE_ANY(HnswPtrAccess(base, e->value)));
@@ -180,6 +191,42 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 	/* Find a page (or two if needed) to insert the tuples */
 	for (;;)
 	{
+		/* Try free space map */
+		if (tryFsm && fsmTries < HNSW_MAX_FSM_TRIES)
+		{
+			currentPage = GetPageWithFreeSpace(index, etupSize);
+			fsmHistory[fsmTries++] = currentPage;
+
+			/*
+			 * Even if a page is returned, it may not be possible to add the
+			 * tuples (see HnswFreeOffset for details), so avoid trying the
+			 * same page again
+			 */
+			if (BlockNumberIsValid(currentPage))
+			{
+				for (int i = 0; i < fsmTries - 1; i++)
+				{
+					if (fsmHistory[i] == currentPage)
+					{
+						currentPage = InvalidBlockNumber;
+						break;
+					}
+				}
+			}
+
+			fsmPage = BlockNumberIsValid(currentPage);
+			tryFsm = BlockNumberIsValid(currentPage);
+		}
+		else
+			fsmPage = false;
+
+		/* Start at insert page if free space map yields nothing */
+		if (!BlockNumberIsValid(currentPage))
+		{
+			insertPage = GetInsertPage(index);
+			currentPage = insertPage;
+		}
+
 		buf = ReadBuffer(index, currentPage);
 		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 
@@ -195,7 +242,7 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 		}
 
 		/* Keep track of first page where element at level 0 can fit */
-		if (!BlockNumberIsValid(newInsertPage) && PageGetFreeSpace(page) >= minCombinedSize)
+		if (!BlockNumberIsValid(newInsertPage) && PageGetFreeSpace(page) >= minCombinedSize && !useFsm)
 			newInsertPage = currentPage;
 
 		/* First, try the fastest path */
@@ -209,7 +256,7 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 		}
 
 		/* Next, try space from a deleted element */
-		if (HnswFreeOffset(index, buf, page, e, etupSize, ntupSize, &nbuf, &npage, &freeOffno, &freeNeighborOffno, &newInsertPage, &tupleVersion))
+		if (HnswFreeOffset(index, buf, page, e, etupSize, ntupSize, &nbuf, &npage, &freeOffno, &freeNeighborOffno, &newInsertPage, &tupleVersion, useFsm))
 		{
 			if (nbuf != buf)
 			{
@@ -224,6 +271,14 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 			ntup->version = tupleVersion;
 
 			break;
+		}
+
+		/* Try another page */
+		if (fsmPage)
+		{
+			UnlockReleaseBuffer(buf);
+			currentPage = InvalidBlockNumber;
+			continue;
 		}
 
 		/* Finally, try space for element only if last page */
@@ -290,7 +345,7 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 
 	/* Added tuple to new page if newInsertPage is not set */
 	/* So can set to neighbor page instead of element page */
-	if (!BlockNumberIsValid(newInsertPage))
+	if (!BlockNumberIsValid(newInsertPage) && !fsmPage)
 		newInsertPage = e->neighborPage;
 
 	if (OffsetNumberIsValid(freeOffno))
@@ -327,6 +382,15 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 	}
 
+	/* Update free space map */
+	if (useFsm)
+	{
+		HnswRecordPageWithFreeSpace(index, e->blkno, page, m);
+
+		if (e->neighborPage != e->blkno)
+			HnswRecordPageWithFreeSpace(index, e->neighborPage, npage, m);
+	}
+
 	/* Commit */
 	if (building)
 	{
@@ -341,7 +405,7 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 		UnlockReleaseBuffer(nbuf);
 
 	/* Update the insert page */
-	if (BlockNumberIsValid(newInsertPage) && newInsertPage != insertPage)
+	if (BlockNumberIsValid(newInsertPage) && BlockNumberIsValid(insertPage) && newInsertPage != insertPage)
 		*updatedInsertPage = newInsertPage;
 }
 
@@ -389,7 +453,7 @@ LoadElementsForInsert(HnswNeighborArray * neighbors, HnswQuery * q, int *idx, Re
 		HnswElement element = HnswPtrAccess(base, hc->element);
 		double		distance;
 
-		HnswLoadElement(element, &distance, q, index, support, true, NULL);
+		HnswLoadElement(element, &distance, q, index, support, true);
 		hc->distance = distance;
 
 		/* Prune element if being deleted */
@@ -470,14 +534,13 @@ ConnectionExists(HnswElement e, HnswNeighborTuple ntup, int startIdx, int lm)
  * Update neighbor
  */
 static void
-UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m, int lm, int lc, Relation index, bool checkExisting, bool building)
+UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m, int lm, int lc, Relation index, bool building)
 {
 	Buffer		buf;
 	Page		page;
 	GenericXLogState *state;
 	HnswNeighborTuple ntup;
 	int			startIdx;
-	OffsetNumber offno = element->neighborOffno;
 
 	/* Register page */
 	buf = ReadBuffer(index, element->neighborPage);
@@ -494,13 +557,17 @@ UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m
 	}
 
 	/* Get tuple */
-	ntup = (HnswNeighborTuple) PageGetItem(page, PageGetItemId(page, offno));
+	ntup = HnswGetNeighborTuple(page, element->neighborOffno);
+
+	/* Safety check */
+	if (lc > element->level)
+		elog(ERROR, "cannot update neighbors at level");
 
 	/* Calculate index for update */
 	startIdx = (element->level - lc) * m;
 
 	/* Check for existing connection */
-	if (checkExisting && ConnectionExists(newElement, ntup, startIdx, lm))
+	if (ConnectionExists(newElement, ntup, startIdx, lm))
 		idx = -1;
 	else if (idx == -2)
 	{
@@ -542,16 +609,14 @@ UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m
  * Update neighbors
  */
 void
-HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, bool checkExisting, bool building)
+HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, bool building)
 {
 	char	   *base = NULL;
 
 	/* Use separate memory context to improve performance for larger vectors */
 	MemoryContext updateCtx = GenerationContextCreate(CurrentMemoryContext,
 													  "Hnsw insert update context",
-#if PG_VERSION_NUM >= 150000
 													  128 * 1024, 128 * 1024,
-#endif
 													  128 * 1024);
 
 	for (int lc = e->level; lc >= 0; lc--)
@@ -571,7 +636,7 @@ HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, 
 			if (idx == -1)
 				continue;
 
-			UpdateNeighborOnDisk(neighborElement, e, idx, m, lm, lc, index, checkExisting, building);
+			UpdateNeighborOnDisk(neighborElement, e, idx, m, lm, lc, index, building);
 		}
 	}
 
@@ -605,7 +670,7 @@ AddDuplicateOnDisk(Relation index, HnswElement element, HnswElement dup, bool bu
 	}
 
 	/* Find space */
-	etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, dup->offno));
+	etup = HnswGetElementTuple(page, dup->offno);
 	for (i = 0; i < HNSW_HEAPTIDS; i++)
 	{
 		if (!ItemPointerIsValid(&etup->heaptids[i]))
@@ -674,14 +739,14 @@ UpdateGraphOnDisk(Relation index, HnswSupport * support, HnswElement element, in
 		return;
 
 	/* Add element */
-	AddElementOnDisk(index, element, m, GetInsertPage(index), &newInsertPage, building);
+	AddElementOnDisk(index, element, m, &newInsertPage, building);
 
 	/* Update insert page if needed */
 	if (BlockNumberIsValid(newInsertPage))
 		HnswUpdateMetaPage(index, 0, NULL, newInsertPage, MAIN_FORKNUM, building);
 
 	/* Update neighbors */
-	HnswUpdateNeighborsOnDisk(index, support, element, m, false, building);
+	HnswUpdateNeighborsOnDisk(index, support, element, m, building);
 
 	/* Update entry point if needed */
 	if (entryPoint == NULL || element->level > entryPoint->level)
@@ -692,12 +757,13 @@ UpdateGraphOnDisk(Relation index, HnswSupport * support, HnswElement element, in
  * Insert a tuple into the index
  */
 bool
-HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPointer heaptid, bool building)
+HnswInsertTupleOnDisk(Relation index, const HnswTypeInfo * typeInfo, HnswSupport * support, Datum value, ItemPointer heaptid, bool building)
 {
 	HnswElement entryPoint;
 	HnswElement element;
 	int			m;
 	int			efConstruction = HnswGetEfConstruction(index);
+	int			dimensions;
 	LOCKMODE	lockmode = ShareLock;
 	char	   *base = NULL;
 
@@ -708,8 +774,11 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	 */
 	LockPage(index, HNSW_UPDATE_LOCK, lockmode);
 
-	/* Get m and entry point */
-	HnswGetMetaPageInfo(index, &m, &entryPoint);
+	/* Get m, dimensions, and entry point */
+	HnswGetMetaPageInfo(index, &m, &dimensions, &entryPoint);
+
+	/* Check dimensions match index */
+	HnswCheckDim(dimensions, typeInfo, support->collation, value);
 
 	/* Create an element */
 	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL);
@@ -730,7 +799,7 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	}
 
 	/* Find neighbors for element */
-	HnswFindElementNeighbors(base, element, entryPoint, index, support, m, efConstruction, false);
+	HnswFindElementNeighbors(base, element, entryPoint, index, support, m, efConstruction, false, building);
 
 	/* Update graph on disk */
 	UpdateGraphOnDisk(index, support, element, m, entryPoint, building);
@@ -757,7 +826,7 @@ HnswInsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid
 	if (!HnswFormIndexValue(&value, values, isnull, typeInfo, &support))
 		return;
 
-	HnswInsertTupleOnDisk(index, &support, value, heaptid, false);
+	HnswInsertTupleOnDisk(index, typeInfo, &support, value, heaptid, false);
 }
 
 /*
@@ -765,12 +834,7 @@ HnswInsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid
  */
 bool
 hnswinsert(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid,
-		   Relation heap, IndexUniqueCheck checkUnique
-#if PG_VERSION_NUM >= 140000
-		   ,bool indexUnchanged
-#endif
-		   ,IndexInfo *indexInfo
-)
+		   Relation heap, IndexUniqueCheck checkUnique, bool indexUnchanged, IndexInfo *indexInfo)
 {
 	MemoryContext oldCtx;
 	MemoryContext insertCtx;

@@ -12,13 +12,22 @@
 #include "port/atomics.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
+#include "storage/freespace.h"
 #include "utils/datum.h"
+#include "utils/float.h"
+#include "utils/fmgrprotos.h"
 #include "utils/memdebug.h"
 #include "utils/rel.h"
 #include "vector.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
+#endif
+
+#ifdef HNSW_USE_READ_STREAM
+#include "storage/read_stream.h"
+#elif defined(HNSW_USE_PREFETCH)
+#include "utils/spccache.h"
 #endif
 
 #if PG_VERSION_NUM < 170000
@@ -181,10 +190,14 @@ HnswCheckNorm(HnswSupport * support, Datum value)
 Buffer
 HnswNewBuffer(Relation index, ForkNumber forkNum)
 {
+#if PG_VERSION_NUM >= 160000
+	return ExtendBufferedRel(BMR_REL(index), forkNum, NULL, EB_LOCK_FIRST | EB_SKIP_EXTENSION_LOCK);
+#else
 	Buffer		buf = ReadBufferExtended(index, forkNum, P_NEW, RBM_NORMAL, NULL);
 
 	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 	return buf;
+#endif
 }
 
 /*
@@ -218,7 +231,7 @@ void
 HnswInitNeighbors(char *base, HnswElement element, int m, HnswAllocator * allocator)
 {
 	int			level = element->level;
-	HnswNeighborArrayPtr *neighborList = (HnswNeighborArrayPtr *) HnswAlloc(allocator, sizeof(HnswNeighborArrayPtr) * (level + 1));
+	HnswNeighborArrayPtr *neighborList = (HnswNeighborArrayPtr *) HnswAlloc(allocator, mul_size(sizeof(HnswNeighborArrayPtr), add_size(level, 1)));
 
 	HnswPtrStore(base, element->neighbors, neighborList);
 
@@ -246,7 +259,8 @@ HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel,
 {
 	HnswElement element = HnswAlloc(allocator, sizeof(HnswElementData));
 
-	int			level = (int) (-log(RandomDouble()) * ml);
+	double		uniform = pg_prng_double(&pg_global_prng_state);
+	int			level = uniform == 0.0 ? maxLevel : (int) (-log(uniform) * ml);
 
 	/* Cap level */
 	if (level > maxLevel)
@@ -273,6 +287,10 @@ HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel,
 void
 HnswAddHeapTid(HnswElement element, ItemPointer heaptid)
 {
+	/* Safety check */
+	if (element->heaptidsLength >= HNSW_HEAPTIDS)
+		elog(ERROR, "array full");
+
 	element->heaptids[element->heaptidsLength++] = *heaptid;
 }
 
@@ -282,7 +300,7 @@ HnswAddHeapTid(HnswElement element, ItemPointer heaptid)
 HnswElement
 HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
 {
-	HnswElement element = palloc(sizeof(HnswElementData));
+	HnswElement element = palloc_object(HnswElementData);
 	char	   *base = NULL;
 
 	element->blkno = blkno;
@@ -296,7 +314,7 @@ HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
  * Get the metapage info
  */
 void
-HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
+HnswGetMetaPageInfo(Relation index, int *m, int *dimensions, HnswElement * entryPoint)
 {
 	Buffer		buf;
 	Page		page;
@@ -312,6 +330,9 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 
 	if (m != NULL)
 		*m = metap->m;
+
+	if (dimensions != NULL)
+		*dimensions = metap->dimensions;
 
 	if (entryPoint != NULL)
 	{
@@ -335,7 +356,7 @@ HnswGetEntryPoint(Relation index)
 {
 	HnswElement entryPoint;
 
-	HnswGetMetaPageInfo(index, NULL, &entryPoint);
+	HnswGetMetaPageInfo(index, NULL, NULL, &entryPoint);
 
 	return entryPoint;
 }
@@ -531,20 +552,27 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
  * Load an element and optionally get its distance from q
  */
 static void
-HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance, HnswElement * element)
+HnswLoadElementImpl(Buffer buf, OffsetNumber offno, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance, HnswElement * element, bool vacuuming, bool skipDeleted)
 {
-	Buffer		buf;
 	Page		page;
 	HnswElementTuple etup;
 
-	/* Read vector */
-	buf = ReadBuffer(index, blkno);
+	/* Read tuple */
 	LockBuffer(buf, BUFFER_LOCK_SHARE);
 	page = BufferGetPage(buf);
+	etup = HnswGetElementTuple(page, offno);
 
-	etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, offno));
+	/* Handle deleted */
+	if (unlikely(etup->deleted))
+	{
+		if (skipDeleted)
+		{
+			UnlockReleaseBuffer(buf);
+			return;
+		}
 
-	Assert(HnswIsElementTuple(etup));
+		elog(ERROR, "cannot load deleted element");
+	}
 
 	/* Calculate distance */
 	if (distance != NULL)
@@ -556,12 +584,12 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 	}
 
 	/* Load element */
-	if (distance == NULL || maxDistance == NULL || *distance < *maxDistance)
+	if (distance == NULL || maxDistance == NULL || float8_lt(*distance, *maxDistance))
 	{
 		if (*element == NULL)
-			*element = HnswInitElementFromBlock(blkno, offno);
+			*element = HnswInitElementFromBlock(BufferGetBlockNumber(buf), offno);
 
-		HnswLoadElementFromTuple(*element, etup, true, loadVec);
+		HnswLoadElementFromTuple(*element, etup, true, vacuuming ? ItemPointerIsValid(&etup->heaptids[0]) : loadVec);
 	}
 
 	UnlockReleaseBuffer(buf);
@@ -571,9 +599,11 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
  * Load an element and optionally get its distance from q
  */
 void
-HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance)
+HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec)
 {
-	HnswLoadElementImpl(element->blkno, element->offno, distance, q, index, support, loadVec, maxDistance, &element);
+	Buffer		buf = ReadBuffer(index, element->blkno);
+
+	HnswLoadElementImpl(buf, element->offno, distance, q, index, support, loadVec, NULL, &element, false, false);
 }
 
 /*
@@ -593,7 +623,7 @@ GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport *
 static HnswSearchCandidate *
 HnswInitSearchCandidate(char *base, HnswElement element, double distance)
 {
-	HnswSearchCandidate *sc = palloc(sizeof(HnswSearchCandidate));
+	HnswSearchCandidate *sc = palloc_object(HnswSearchCandidate);
 
 	HnswPtrStore(base, sc->element, element);
 	sc->distance = distance;
@@ -612,7 +642,7 @@ HnswEntryCandidate(char *base, HnswElement entryPoint, HnswQuery * q, Relation i
 	if (inMemory)
 		distance = GetElementDistance(base, entryPoint, q, support);
 	else
-		HnswLoadElement(entryPoint, &distance, q, index, support, loadVec, NULL);
+		HnswLoadElement(entryPoint, &distance, q, index, support, loadVec);
 
 	return HnswInitSearchCandidate(base, entryPoint, distance);
 }
@@ -623,10 +653,10 @@ HnswEntryCandidate(char *base, HnswElement entryPoint, HnswQuery * q, Relation i
 static int
 CompareNearestCandidates(const pairingheap_node *a, const pairingheap_node *b, void *arg)
 {
-	if (HnswGetSearchCandidateConst(c_node, a)->distance < HnswGetSearchCandidateConst(c_node, b)->distance)
+	if (float8_lt(HnswGetSearchCandidateConst(c_node, a)->distance, HnswGetSearchCandidateConst(c_node, b)->distance))
 		return 1;
 
-	if (HnswGetSearchCandidateConst(c_node, a)->distance > HnswGetSearchCandidateConst(c_node, b)->distance)
+	if (float8_gt(HnswGetSearchCandidateConst(c_node, a)->distance, HnswGetSearchCandidateConst(c_node, b)->distance))
 		return -1;
 
 	return 0;
@@ -638,10 +668,10 @@ CompareNearestCandidates(const pairingheap_node *a, const pairingheap_node *b, v
 static int
 CompareNearestDiscardedCandidates(const pairingheap_node *a, const pairingheap_node *b, void *arg)
 {
-	if (HnswGetSearchCandidateConst(w_node, a)->distance < HnswGetSearchCandidateConst(w_node, b)->distance)
+	if (float8_lt(HnswGetSearchCandidateConst(w_node, a)->distance, HnswGetSearchCandidateConst(w_node, b)->distance))
 		return 1;
 
-	if (HnswGetSearchCandidateConst(w_node, a)->distance > HnswGetSearchCandidateConst(w_node, b)->distance)
+	if (float8_gt(HnswGetSearchCandidateConst(w_node, a)->distance, HnswGetSearchCandidateConst(w_node, b)->distance))
 		return -1;
 
 	return 0;
@@ -653,10 +683,10 @@ CompareNearestDiscardedCandidates(const pairingheap_node *a, const pairingheap_n
 static int
 CompareFurthestCandidates(const pairingheap_node *a, const pairingheap_node *b, void *arg)
 {
-	if (HnswGetSearchCandidateConst(w_node, a)->distance < HnswGetSearchCandidateConst(w_node, b)->distance)
+	if (float8_lt(HnswGetSearchCandidateConst(w_node, a)->distance, HnswGetSearchCandidateConst(w_node, b)->distance))
 		return -1;
 
-	if (HnswGetSearchCandidateConst(w_node, a)->distance > HnswGetSearchCandidateConst(w_node, b)->distance)
+	if (float8_gt(HnswGetSearchCandidateConst(w_node, a)->distance, HnswGetSearchCandidateConst(w_node, b)->distance))
 		return 1;
 
 	return 0;
@@ -726,7 +756,7 @@ CountElement(HnswElement skipElement, HnswElement e)
  * Load unvisited neighbors from memory
  */
 static void
-HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, visited_hash * v, int lc, HnswNeighborArray * localNeighborhood, Size neighborhoodSize)
+HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, int unvisitedCapacity, visited_hash * v, int lc, HnswNeighborArray * localNeighborhood, Size neighborhoodSize)
 {
 	/* Get the neighborhood at layer lc */
 	HnswNeighborArray *neighborhood = HnswGetNeighbors(base, element, lc);
@@ -746,7 +776,13 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unv
 		AddToVisited(base, v, hc->element, true, &found);
 
 		if (!found)
+		{
+			/* Safety check */
+			if (*unvisitedLength >= unvisitedCapacity)
+				elog(ERROR, "array full");
+
 			unvisited[(*unvisitedLength)++].element = HnswPtrAccess(base, hc->element);
+		}
 	}
 }
 
@@ -759,13 +795,12 @@ HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation i
 	Buffer		buf;
 	Page		page;
 	HnswNeighborTuple ntup;
-	int			start;
+	Size		start;
 
 	buf = ReadBuffer(index, element->neighborPage);
 	LockBuffer(buf, BUFFER_LOCK_SHARE);
 	page = BufferGetPage(buf);
-
-	ntup = (HnswNeighborTuple) PageGetItem(page, PageGetItemId(page, element->neighborOffno));
+	ntup = HnswGetNeighborTuple(page, element->neighborOffno);
 
 	/*
 	 * Ensure the neighbor tuple has not been deleted or replaced between
@@ -777,9 +812,13 @@ HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation i
 		return false;
 	}
 
+	/* Safety check */
+	if (lc > element->level)
+		elog(ERROR, "cannot load neighbors at level");
+
 	/* Copy to minimize lock time */
-	start = (element->level - lc) * m;
-	memcpy(indextids, ntup->indextids + start, lm * sizeof(ItemPointerData));
+	start = mul_size(element->level - lc, m);
+	memcpy(indextids, ntup->indextids + start, mul_size(sizeof(ItemPointerData), lm));
 
 	UnlockReleaseBuffer(buf);
 	return true;
@@ -789,35 +828,221 @@ HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation i
  * Load unvisited neighbors from disk
  */
 static void
-HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, visited_hash * v, Relation index, int m, int lm, int lc)
+HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, int unvisitedCapacity, visited_hash * v, Relation index, int m, int lm, int lc, HnswSearchState * searchState)
 {
 	ItemPointerData indextids[HNSW_MAX_M * 2];
 
 	*unvisitedLength = 0;
 
-	if (!HnswLoadNeighborTids(element, indextids, index, m, lm, lc))
-		return;
-
-	for (int i = 0; i < lm; i++)
+	if (HnswLoadNeighborTids(element, indextids, index, m, lm, lc))
 	{
-		ItemPointer indextid = &indextids[i];
-		bool		found;
+		for (int i = 0; i < lm; i++)
+		{
+			ItemPointer indextid = &indextids[i];
+			bool		found;
 
-		if (!ItemPointerIsValid(indextid))
-			break;
+			if (!ItemPointerIsValid(indextid))
+				break;
 
-		tidhash_insert(v->tids, *indextid, &found);
+			tidhash_insert(v->tids, *indextid, &found);
 
-		if (!found)
-			unvisited[(*unvisitedLength)++].indextid = *indextid;
+			if (!found)
+			{
+				/* Safety check */
+				if (*unvisitedLength >= unvisitedCapacity)
+					elog(ERROR, "array full");
+
+				unvisited[(*unvisitedLength)++].indextid = *indextid;
+			}
+		}
 	}
+
+#ifdef HNSW_USE_READ_STREAM
+	/* Restore read-ahead distance */
+	read_stream_resume(searchState->stream);
+#endif
+}
+
+/*
+ * Get next block number for search
+ */
+static inline BlockNumber
+HnswSearchNextBlock(HnswSearchState * searchState, OffsetNumber *offno)
+{
+	HnswUnvisited *uv;
+
+	if (searchState->visited >= searchState->unvisitedLength)
+		return InvalidBlockNumber;
+
+	uv = &searchState->unvisited[searchState->visited++];
+	*offno = ItemPointerGetOffsetNumber(&uv->indextid);
+	return ItemPointerGetBlockNumber(&uv->indextid);
+}
+
+#ifdef HNSW_USE_READ_STREAM
+/*
+ * Get next block number for read stream
+ */
+static BlockNumber
+HnswReadStreamNextBlock(ReadStream *stream, void *callback_private_data, void *per_buffer_data)
+{
+	BlockNumber blkno = HnswSearchNextBlock((HnswSearchState *) callback_private_data, (OffsetNumber *) per_buffer_data);
+
+	if (!BlockNumberIsValid(blkno))
+		return read_stream_pause(stream);
+
+	return blkno;
+}
+#endif
+
+/*
+ * Initialize the search state
+ */
+void
+HnswInitSearchState(HnswSearchState * searchState, Relation index, bool maintenance)
+{
+#if defined(HNSW_USE_READ_STREAM) || defined(HNSW_USE_PREFETCH)
+	bool		inMemory = index == NULL;
+#endif
+
+	searchState->index = index;
+
+#ifdef HNSW_USE_READ_STREAM
+	if (!inMemory)
+	{
+		int			flags = READ_STREAM_DEFAULT;
+
+		if (maintenance)
+			flags |= READ_STREAM_MAINTENANCE;
+
+		searchState->stream = read_stream_begin_relation(flags, NULL, index, MAIN_FORKNUM, HnswReadStreamNextBlock, searchState, sizeof(OffsetNumber));
+	}
+	else
+		searchState->stream = NULL;
+#elif defined(HNSW_USE_PREFETCH)
+	if (!inMemory)
+	{
+		int			ioConcurrency;
+		int			capacity = HNSW_MAX_M * 2;
+
+		if (maintenance)
+			ioConcurrency = get_tablespace_maintenance_io_concurrency(index->rd_rel->reltablespace);
+		else
+			ioConcurrency = get_tablespace_io_concurrency(index->rd_rel->reltablespace);
+
+		searchState->maxPrefetch = Min(Max(ioConcurrency, 0), capacity);
+		searchState->prefetched = palloc_array_checked(ItemPointerData, capacity);
+		searchState->prefetchedLength = 0;
+		searchState->prefetchedCapacity = capacity;
+		searchState->prefetchedVisited = 0;
+		searchState->prefetchDone = false;
+	}
+	else
+		searchState->prefetched = NULL;
+#endif
+}
+
+/*
+ * End the search state
+ */
+void
+HnswEndSearchState(HnswSearchState * searchState)
+{
+#ifdef HNSW_USE_READ_STREAM
+	if (searchState->stream != NULL)
+		read_stream_end(searchState->stream);
+#elif defined(HNSW_USE_PREFETCH)
+	if (searchState->prefetched != NULL)
+		pfree(searchState->prefetched);
+#endif
+}
+
+/*
+ * Read next buffer for search
+ */
+static inline Buffer
+HnswSearchNextBuffer(HnswSearchState * searchState, OffsetNumber *offno)
+{
+#ifdef HNSW_USE_READ_STREAM
+	Buffer		buf;
+	void	   *offnoPtr;
+
+	buf = read_stream_next_buffer(searchState->stream, &offnoPtr);
+
+	if (BufferIsValid(buf))
+		*offno = *((OffsetNumber *) offnoPtr);
+
+	return buf;
+#elif defined(HNSW_USE_PREFETCH)
+	for (;;)
+	{
+		if (!searchState->prefetchDone)
+		{
+			BlockNumber blkno = HnswSearchNextBlock(searchState, offno);
+
+			if (BlockNumberIsValid(blkno))
+			{
+				PrefetchBufferResult prefetchResult = PrefetchBuffer(searchState->index, MAIN_FORKNUM, blkno);
+				Buffer		buf = prefetchResult.recent_buffer;
+				ItemPointer indextid;
+#if PG_VERSION_NUM >= 160000
+				RelFileLocator rlocator = searchState->index->rd_locator;
+#else
+				RelFileNode rlocator = searchState->index->rd_node;
+#endif
+
+				/* Return buffer if immediately available */
+				if (BufferIsValid(buf) && ReadRecentBuffer(rlocator, MAIN_FORKNUM, blkno, buf))
+					return buf;
+
+				/* Safety check */
+				if (searchState->prefetchedLength >= searchState->prefetchedCapacity)
+					elog(ERROR, "array full");
+
+				/* Otherwise, add to prefetched list */
+				indextid = &searchState->prefetched[searchState->prefetchedLength++];
+				ItemPointerSet(indextid, blkno, *offno);
+
+				/* Try another block if not at prefetch limit */
+				if (searchState->prefetchedLength - searchState->prefetchedVisited < searchState->maxPrefetch)
+					continue;
+			}
+			else
+				searchState->prefetchDone = true;
+		}
+
+		/* Get next prefetched buffer */
+		if (searchState->prefetchedVisited < searchState->prefetchedLength)
+		{
+			ItemPointer indextid = &searchState->prefetched[searchState->prefetchedVisited++];
+
+			*offno = ItemPointerGetOffsetNumber(indextid);
+
+			return ReadBuffer(searchState->index, ItemPointerGetBlockNumber(indextid));
+		}
+
+		/* Reset prefetch state */
+		searchState->prefetchedLength = 0;
+		searchState->prefetchedVisited = 0;
+		searchState->prefetchDone = false;
+
+		return InvalidBuffer;
+	}
+#else
+	BlockNumber blkno = HnswSearchNextBlock(searchState, offno);
+
+	if (!BlockNumberIsValid(blkno))
+		return InvalidBuffer;
+
+	return ReadBuffer(searchState->index, blkno);
+#endif
 }
 
 /*
  * Algorithm 2 from paper
  */
 List *
-HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples)
+HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, HnswSearchState * searchState)
 {
 	List	   *w = NIL;
 	pairingheap *C = pairingheap_allocate(CompareNearestCandidates, NULL);
@@ -828,9 +1053,11 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	HnswNeighborArray *localNeighborhood = NULL;
 	Size		neighborhoodSize = 0;
 	int			lm = HnswGetLayerM(m, lc);
-	HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
-	int			unvisitedLength;
 	bool		inMemory = index == NULL;
+
+	searchState->unvisited = palloc_array_checked(HnswUnvisited, lm);
+	searchState->unvisitedLength = 0;
+	searchState->unvisitedCapacity = lm;
 
 	if (v == NULL)
 	{
@@ -886,21 +1113,23 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		HnswSearchCandidate *f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 		HnswElement cElement;
 
-		if (c->distance > f->distance)
+		if (float8_gt(c->distance, f->distance))
 			break;
 
 		cElement = HnswPtrAccess(base, c->element);
 
 		if (inMemory)
-			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
+			HnswLoadUnvisitedFromMemory(base, cElement, searchState->unvisited, &searchState->unvisitedLength, searchState->unvisitedCapacity, v, lc, localNeighborhood, neighborhoodSize);
 		else
-			HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
+			HnswLoadUnvisitedFromDisk(cElement, searchState->unvisited, &searchState->unvisitedLength, searchState->unvisitedCapacity, v, index, m, lm, lc, searchState);
 
 		/* OK to count elements instead of tuples */
 		if (tuples != NULL)
-			(*tuples) += unvisitedLength;
+			(*tuples) += searchState->unvisitedLength;
 
-		for (int i = 0; i < unvisitedLength; i++)
+		searchState->visited = 0;
+
+		for (;;)
 		{
 			HnswElement eElement;
 			HnswSearchCandidate *e;
@@ -911,24 +1140,34 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 			if (inMemory)
 			{
-				eElement = unvisited[i].element;
+				if (searchState->visited >= searchState->unvisitedLength)
+					break;
+
+				eElement = searchState->unvisited[searchState->visited++].element;
 				eDistance = GetElementDistance(base, eElement, q, support);
 			}
 			else
 			{
-				ItemPointer indextid = &unvisited[i].indextid;
-				BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
-				OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
+				Buffer		buf;
+				OffsetNumber offno;
+
+				buf = HnswSearchNextBuffer(searchState, &offno);
+				if (!BufferIsValid(buf))
+					break;
 
 				/* Avoid any allocations if not adding */
 				eElement = NULL;
-				HnswLoadElementImpl(blkno, offno, &eDistance, q, index, support, inserting, alwaysAdd || discarded != NULL ? NULL : &f->distance, &eElement);
+				HnswLoadElementImpl(buf, offno, &eDistance, q, index, support, inserting, alwaysAdd || discarded != NULL ? NULL : &f->distance, &eElement, skipElement != NULL, true);
 
 				if (eElement == NULL)
 					continue;
 			}
 
-			if (!(eDistance < f->distance || alwaysAdd))
+			/* Make robust to issues */
+			if (eElement->level < lc)
+				continue;
+
+			if (!(float8_lt(eDistance, f->distance) || alwaysAdd))
 			{
 				if (discarded != NULL)
 				{
@@ -939,10 +1178,6 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 				continue;
 			}
-
-			/* Make robust to issues */
-			if (eElement->level < lc)
-				continue;
 
 			/* Create a new candidate */
 			e = HnswInitSearchCandidate(base, eElement, eDistance);
@@ -990,16 +1225,16 @@ CompareCandidateDistances(const ListCell *a, const ListCell *b)
 	HnswCandidate *hca = lfirst(a);
 	HnswCandidate *hcb = lfirst(b);
 
-	if (hca->distance < hcb->distance)
+	if (float4_lt(hca->distance, hcb->distance))
 		return 1;
 
-	if (hca->distance > hcb->distance)
+	if (float4_gt(hca->distance, hcb->distance))
 		return -1;
 
-	if (HnswPtrPointer(hca->element) < HnswPtrPointer(hcb->element))
+	if ((uintptr_t) HnswPtrPointer(hca->element) < (uintptr_t) HnswPtrPointer(hcb->element))
 		return 1;
 
-	if (HnswPtrPointer(hca->element) > HnswPtrPointer(hcb->element))
+	if ((uintptr_t) HnswPtrPointer(hca->element) > (uintptr_t) HnswPtrPointer(hcb->element))
 		return -1;
 
 	return 0;
@@ -1014,10 +1249,10 @@ CompareCandidateDistancesOffset(const ListCell *a, const ListCell *b)
 	HnswCandidate *hca = lfirst(a);
 	HnswCandidate *hcb = lfirst(b);
 
-	if (hca->distance < hcb->distance)
+	if (float4_lt(hca->distance, hcb->distance))
 		return 1;
 
-	if (hca->distance > hcb->distance)
+	if (float4_gt(hca->distance, hcb->distance))
 		return -1;
 
 	if (HnswPtrOffset(hca->element) < HnswPtrOffset(hcb->element))
@@ -1046,7 +1281,7 @@ CheckElementCloser(char *base, HnswCandidate * e, List *r, HnswSupport * support
 		Datum		riValue = HnswGetValue(base, riElement);
 		float		distance = HnswGetDistance(eValue, riValue, support);
 
-		if (distance <= e->distance)
+		if (float4_le(distance, e->distance))
 			return false;
 	}
 
@@ -1071,7 +1306,7 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	if (list_length(w) <= lm)
 		return w;
 
-	wd = palloc(sizeof(HnswCandidate *) * list_length(w));
+	wd = palloc_array_checked(HnswCandidate *, list_length(w));
 
 	/* Ensure order of candidates is deterministic for closer caching */
 	if (sortCandidates)
@@ -1246,8 +1481,15 @@ RemoveElements(char *base, List *w, HnswElement skipElement)
 		if (skipElement != NULL && hce->blkno == skipElement->blkno && hce->offno == skipElement->offno)
 			continue;
 
-		if (hce->heaptidsLength != 0)
-			w2 = lappend(w2, hc);
+		/* Skip elements being deleted */
+		if (hce->heaptidsLength == 0)
+			continue;
+
+		/* Ensure vector is loaded */
+		if (HnswPtrAccess(base, hce->value) == NULL)
+			elog(ERROR, "vector not loaded");
+
+		w2 = lappend(w2, hc);
 	}
 
 	return w2;
@@ -1273,7 +1515,7 @@ PrecomputeHash(char *base, HnswElement element)
  * Algorithm 1 from paper
  */
 void
-HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing)
+HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing, bool maintenance)
 {
 	List	   *ep;
 	List	   *w;
@@ -1282,6 +1524,9 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 	HnswQuery	q;
 	HnswElement skipElement = existing ? element : NULL;
 	bool		inMemory = index == NULL;
+	HnswSearchState searchState;
+
+	HnswInitSearchState(&searchState, index, maintenance);
 
 	q.value = HnswGetValue(base, element);
 
@@ -1300,7 +1545,7 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 	/* 1st phase: greedy search to insert level */
 	for (int lc = entryLevel; lc >= level + 1; lc--)
 	{
-		w = HnswSearchLayer(base, &q, ep, 1, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL);
+		w = HnswSearchLayer(base, &q, ep, 1, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, &searchState);
 		ep = w;
 	}
 
@@ -1319,13 +1564,13 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 		List	   *lw = NIL;
 		ListCell   *lc2;
 
-		w = HnswSearchLayer(base, &q, ep, efConstruction, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL);
+		w = HnswSearchLayer(base, &q, ep, efConstruction, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, &searchState);
 
 		/* Convert search candidates to candidates */
 		foreach(lc2, w)
 		{
 			HnswSearchCandidate *sc = lfirst(lc2);
-			HnswCandidate *hc = palloc(sizeof(HnswCandidate));
+			HnswCandidate *hc = palloc_object(HnswCandidate);
 
 			hc->element = sc->element;
 			hc->distance = sc->distance;
@@ -1349,7 +1594,72 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 
 		ep = w;
 	}
+
+	HnswEndSearchState(&searchState);
 }
+
+/*
+ * Record free space
+ */
+void
+HnswRecordPageWithFreeSpace(Relation index, BlockNumber blkno, Page page, int m)
+{
+	Size		freeSpace = 0;
+	OffsetNumber maxoffno = PageGetMaxOffsetNumber(page);
+
+	for (OffsetNumber offno = FirstOffsetNumber; offno <= maxoffno; offno = OffsetNumberNext(offno))
+	{
+		ItemId		eitemid = PageGetItemId(page, offno);
+		HnswElementTuple etup = (HnswElementTuple) PageGetItem(page, eitemid);
+		Size		itemsize;
+
+		/* Skip neighbor tuples */
+		if (!HnswIsElementTuple(etup))
+			continue;
+
+		/* Skip live tuples */
+		if (!etup->deleted)
+			continue;
+
+		/* Keep track of largest element tuple that will fit */
+		itemsize = ItemIdGetLength(eitemid) + PageGetExactFreeSpace(page);
+
+		freeSpace = Max(freeSpace, itemsize);
+	}
+
+	/*
+	 * If no deleted element tuples, calculate largest element tuple that will
+	 * fit along with neighbor tuple
+	 */
+	if (freeSpace == 0)
+	{
+		Size		pageSpace = PageGetFreeSpace(page);
+		Size		ntupSpace = HNSW_NEIGHBOR_TUPLE_SIZE(0, m) + sizeof(ItemIdData);
+
+		if (pageSpace > ntupSpace)
+			freeSpace = pageSpace - ntupSpace;
+	}
+
+	RecordPageWithFreeSpace(index, blkno, freeSpace);
+}
+
+/*
+ * Check dimensions match index
+ */
+void
+HnswCheckDim(int expected, const HnswTypeInfo * typeInfo, Oid collation, Datum value)
+{
+	int32		dim = DatumGetInt32(DirectFunctionCall1Coll(typeInfo->dimensions, collation, value));
+
+	if (dim != expected)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_EXCEPTION),
+				 errmsg("expected %d dimensions, not %d", expected, dim)));
+}
+
+PGDLLEXPORT Datum vector_dims(PG_FUNCTION_ARGS);
+PGDLLEXPORT Datum halfvec_vector_dims(PG_FUNCTION_ARGS);
+PGDLLEXPORT Datum sparsevec_vector_dims(PG_FUNCTION_ARGS);
 
 PGDLLEXPORT Datum l2_normalize(PG_FUNCTION_ARGS);
 PGDLLEXPORT Datum halfvec_l2_normalize(PG_FUNCTION_ARGS);
@@ -1377,9 +1687,12 @@ HnswGetTypeInfo(Relation index)
 	if (procinfo == NULL)
 	{
 		static const HnswTypeInfo typeInfo = {
+			.typeName = "vector",
 			.maxDimensions = HNSW_MAX_DIM,
+			.dimensions = vector_dims,
 			.normalize = l2_normalize,
-			.checkValue = NULL
+			.checkValue = NULL,
+			.useFsm = false
 		};
 
 		return (&typeInfo);
@@ -1393,9 +1706,12 @@ Datum
 hnsw_halfvec_support(PG_FUNCTION_ARGS)
 {
 	static const HnswTypeInfo typeInfo = {
+		.typeName = "halfvec",
 		.maxDimensions = HNSW_MAX_DIM * 2,
+		.dimensions = halfvec_vector_dims,
 		.normalize = halfvec_l2_normalize,
-		.checkValue = NULL
+		.checkValue = NULL,
+		.useFsm = false
 	};
 
 	PG_RETURN_POINTER(&typeInfo);
@@ -1406,9 +1722,12 @@ Datum
 hnsw_bit_support(PG_FUNCTION_ARGS)
 {
 	static const HnswTypeInfo typeInfo = {
+		.typeName = "bit",
 		.maxDimensions = HNSW_MAX_DIM * 32,
+		.dimensions = bitlength,
 		.normalize = NULL,
-		.checkValue = NULL
+		.checkValue = NULL,
+		.useFsm = false
 	};
 
 	PG_RETURN_POINTER(&typeInfo);
@@ -1419,9 +1738,12 @@ Datum
 hnsw_sparsevec_support(PG_FUNCTION_ARGS)
 {
 	static const HnswTypeInfo typeInfo = {
+		.typeName = "sparsevec",
 		.maxDimensions = SPARSEVEC_MAX_DIM,
+		.dimensions = sparsevec_vector_dims,
 		.normalize = sparsevec_l2_normalize,
-		.checkValue = SparsevecCheckValue
+		.checkValue = SparsevecCheckValue,
+		.useFsm = true
 	};
 
 	PG_RETURN_POINTER(&typeInfo);

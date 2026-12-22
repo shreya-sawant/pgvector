@@ -35,9 +35,12 @@ SELECT '{1:1,}/1'::sparsevec;
 SELECT '{1:0,2:1,3:0}/3'::sparsevec;
 SELECT '{2:1,1:1}/2'::sparsevec;
 SELECT '{1:1,1:1}/2'::sparsevec;
+SELECT '{1:0,1:1}/2'::sparsevec;
+SELECT '{1:1,1:0}/2'::sparsevec;
 SELECT '{1:1,2:1,1:1}/2'::sparsevec;
 SELECT '{}/5'::sparsevec;
 SELECT '{}/-1'::sparsevec;
+SELECT '{}/1000000000'::sparsevec;
 SELECT '{}/1000000001'::sparsevec;
 SELECT '{}/2147483648'::sparsevec;
 SELECT '{}/-2147483649'::sparsevec;
@@ -49,6 +52,8 @@ SELECT '{-2147483648:1}/1'::sparsevec;
 SELECT '{-2147483649:1}/1'::sparsevec;
 SELECT '{0:1}/1'::sparsevec;
 SELECT '{2:1}/1'::sparsevec;
+SELECT ('{' || string_agg(n || ':0', ',') || '}/16001')::sparsevec FROM generate_series(1, 16001) n;
+SELECT ('{' || string_agg(n || ':1', ',') || '}/16001')::sparsevec FROM generate_series(1, 16001) n;
 
 SELECT '{}/3'::sparsevec(3);
 SELECT '{}/3'::sparsevec(2);
@@ -77,6 +82,9 @@ SELECT sparsevec_cmp('{1:1,2:2}/2', '{1:1,2:2,3:3}/3');
 SELECT sparsevec_cmp('{1:1,2:2,3:3}/3', '{1:1,2:2}/2');
 SELECT sparsevec_cmp('{1:1,2:2}/2', '{1:2,2:3,3:4}/3');
 SELECT sparsevec_cmp('{1:2,2:3}/2', '{1:1,2:2,3:3}/3');
+
+SELECT vector_dims('{1:3,2:4}/5'::sparsevec);
+SELECT vector_dims('{}/1000000000'::sparsevec);
 
 SELECT round(l2_norm('{1:1,2:1}/2'::sparsevec)::numeric, 5);
 SELECT l2_norm('{1:3,2:4}/2'::sparsevec);

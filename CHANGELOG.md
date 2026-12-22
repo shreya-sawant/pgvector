@@ -1,3 +1,64 @@
+## 1.0.1 (unreleased)
+
+- Fixed possible error with index scans on replicas during HNSW vacuuming
+- Fixed compilation error with musl on aarch64
+
+## 1.0.0 (2026-12-08)
+
+See [these notes](https://github.com/pgvector/pgvector#10) when upgrading.
+
+- Enabled iterative index scans by default for HNSW
+- Changed default probes to `sqrt(lists)` for IVFFlat
+- Added asynchronous I/O for indexes
+- Added vacuuming progress for indexes
+- Added `vector_dims` function for `sparsevec`
+- Added GUC parameters to `EXPLAIN (SETTINGS)` output
+- Improved performance of `vector` distance functions with AVX-512F when compiled for portability
+- Improved performance of `halfvec` distance functions with F16C
+- Improved performance of `halfvec` distance functions with SVE2
+- Improved performance of `bit` distance functions with SVE when compiled for portability
+- Improved performance of IVFFlat index scans
+- Improved performance of HNSW inserts with `sparsevec`
+- Improved `amvalidate` for indexes
+- Improved property testing for indexes
+- Reduced memory usage for HNSW vacuuming
+- Fixed possible error with iterative index scans during HNSW vacuuming
+- Fixed index scans being used without `LIMIT`
+- Fixed ordering of NaN distances for index scans
+- Fixed space reuse for IVFFlat in certain cases
+- Fixed broken HOT chain handling for parallel index builds
+- Fixed buffer usage statistics for parallel index builds
+- Fixed worker query ID for parallel index builds
+- Switched to compiling for portability by default
+- Updated Docker tags to use Trixie by default
+- Dropped support for Postgres 13 and 14
+
+## 0.8.7 (2026-10-01)
+
+- Fixed buffer overflow with IVFFlat index build - [more info](https://github.com/pgvector/pgvector/issues/1036)
+- Fixed error with `avg` aggregate when no matching rows
+
+## 0.8.6 (2026-07-29)
+
+- Fixed buffer overflow with IVFFlat index build on 32-bit systems - [more info](https://github.com/pgvector/pgvector/issues/1006)
+- Fixed array to `sparsevec` cast not limiting non-zero elements
+- Fixed memory usage for IVFFlat index scans with nested loop joins
+
+## 0.8.5 (2026-07-08)
+
+- Reduced memory usage for small tables for IVFFlat index builds
+
+## 0.8.4 (2026-06-30)
+
+- Fixed `hnsw graph not repaired` error with HNSW vacuuming
+- Fixed possible error with inserts during HNSW vacuuming
+- Fixed memory exceeding `maintenance_work_mem` with IVFFlat index builds
+
+## 0.8.3 (2026-06-17)
+
+- Fixed possible index corruption with HNSW vacuuming
+- Fixed performance regression with Hamming distance and Jaccard distance with Postgres 18
+
 ## 0.8.2 (2026-02-25)
 
 - Fixed buffer overflow with parallel HNSW index build - [more info](https://github.com/pgvector/pgvector/issues/959)
@@ -67,7 +128,7 @@
 
 ## 0.6.0 (2024-01-29)
 
-If upgrading with Postgres 12 or Docker, see [these notes](https://github.com/pgvector/pgvector#060).
+If upgrading with Postgres 12 or Docker, see [these notes](https://github.com/pgvector/pgvector/blob/v0.6.0/README.md#060).
 
 - Added support for parallel index builds for HNSW
 - Added validation for GUC parameters

@@ -27,8 +27,14 @@
 #include "parser/scansup.h"
 #endif
 
+#if PG_VERSION_NUM >= 190000
+#define palloc_array_checked(type, count) palloc_array(type, count)
+#else
+#define palloc_array_checked(type, count) ((type *) palloc(mul_size(sizeof(type), count)))
+#endif
+
 #define STATE_DIMS(x) (ARR_DIMS(x)[0] - 1)
-#define CreateStateDatums(dim) palloc(sizeof(Datum) * (dim + 1))
+#define CreateStateDatums(dim) palloc_array_checked(Datum, (dim) + 1)
 
 /*
  * Get a half from a message buffer
@@ -127,7 +133,7 @@ HalfVector *
 InitHalfVector(int dim)
 {
 	HalfVector *result;
-	int			size;
+	Size		size;
 
 	size = HALFVEC_SIZE(dim);
 	result = (HalfVector *) palloc0(size);
@@ -206,7 +212,7 @@ halfvec_in(PG_FUNCTION_ARGS)
 		float		val;
 		char	   *stringEnd;
 
-		if (dim == HALFVEC_MAX_DIM)
+		if (dim >= HALFVEC_MAX_DIM)
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("halfvec cannot have more than %d dimensions", HALFVEC_MAX_DIM)));
@@ -300,11 +306,11 @@ halfvec_out(PG_FUNCTION_ARGS)
 	 * dim * (FLOAT_SHORTEST_DECIMAL_LEN - 1) bytes for
 	 * float_to_shortest_decimal_bufn
 	 *
-	 * dim - 1 bytes for separator
+	 * max(dim - 1, 0) bytes for separator
 	 *
 	 * 3 bytes for [, ], and \0
 	 */
-	buf = (char *) palloc(FLOAT_SHORTEST_DECIMAL_LEN * dim + 2);
+	buf = (char *) palloc(add_size(mul_size(FLOAT_SHORTEST_DECIMAL_LEN, dim), 3));
 	ptr = buf;
 
 	AppendChar(ptr, '[');
@@ -404,8 +410,8 @@ halfvec_send(PG_FUNCTION_ARGS)
 	StringInfoData buf;
 
 	pq_begintypsend(&buf);
-	pq_sendint(&buf, vec->dim, sizeof(int16));
-	pq_sendint(&buf, vec->unused, sizeof(int16));
+	pq_sendint16(&buf, vec->dim);
+	pq_sendint16(&buf, vec->unused);
 	for (int i = 0; i < vec->dim; i++)
 		pq_sendhalf(&buf, vec->x[i]);
 
@@ -513,7 +519,7 @@ halfvec_to_float4(PG_FUNCTION_ARGS)
 	Datum	   *datums;
 	ArrayType  *result;
 
-	datums = (Datum *) palloc(sizeof(Datum) * vec->dim);
+	datums = palloc_array_checked(Datum, vec->dim);
 
 	for (int i = 0; i < vec->dim; i++)
 		datums[i] = Float4GetDatum(HalfToFloat4(vec->x[i]));
@@ -731,7 +737,11 @@ halfvec_l2_normalize(PG_FUNCTION_ARGS)
 
 	/* Auto-vectorized */
 	for (int i = 0; i < a->dim; i++)
-		norm += (double) HalfToFloat4(ax[i]) * (double) HalfToFloat4(ax[i]);
+	{
+		double		axi = (double) HalfToFloat4(ax[i]);
+
+		norm += axi * axi;
+	}
 
 	norm = sqrt(norm);
 
@@ -1102,7 +1112,7 @@ halfvec_accum(PG_FUNCTION_ARGS)
 	ArrayType  *statearray = PG_GETARG_ARRAYTYPE_P(0);
 	HalfVector *newval = PG_GETARG_HALFVEC_P(1);
 	float8	   *statevalues;
-	int16		dim;
+	int			dim;
 	bool		newarr;
 	float8		n;
 	Datum	   *statedatums;
@@ -1163,7 +1173,7 @@ halfvec_avg(PG_FUNCTION_ARGS)
 	ArrayType  *statearray = PG_GETARG_ARRAYTYPE_P(0);
 	float8	   *statevalues;
 	float8		n;
-	uint16		dim;
+	int			dim;
 	HalfVector *result;
 
 	/* Check array before using */
@@ -1205,7 +1215,15 @@ sparsevec_to_halfvec(PG_FUNCTION_ARGS)
 
 	result = InitHalfVector(dim);
 	for (int i = 0; i < svec->nnz; i++)
-		result->x[svec->indices[i]] = Float4ToHalf(values[i]);
+	{
+		int32		index = svec->indices[i];
+
+		/* Safety check */
+		if (index < 0 || index >= dim)
+			elog(ERROR, "index out of bounds");
+
+		result->x[index] = Float4ToHalf(values[i]);
+	}
 
 	PG_RETURN_POINTER(result);
 }

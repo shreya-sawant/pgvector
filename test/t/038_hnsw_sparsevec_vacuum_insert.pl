@@ -14,29 +14,42 @@ $node->safe_psql("postgres", "CREATE EXTENSION vector;");
 $node->safe_psql("postgres", "CREATE TABLE tst (i serial, v sparsevec(100000));");
 $node->safe_psql("postgres", "CREATE INDEX ON tst USING hnsw (v sparsevec_l2_ops);");
 
+sub random_sparsevec
+{
+	my ($nnz) = @_;
+	my @elements;
+	my %indices;
+	while (@elements < $nnz)
+	{
+		my $index = int(rand(100000)) + 1;
+		if (!exists($indices{$index}))
+		{
+			my $value = rand();
+			push(@elements, "$index:$value");
+			$indices{$index} = 1;
+		}
+	}
+	return "{" . join(",", @elements) . "}/100000";
+}
+
+my @sizes;
+
 for (1 .. 3)
 {
 	for (1 .. 100)
 	{
-		my @elements;
-		my %indices;
-		for (1 .. int(rand() * 100))
-		{
-			my $index = int(rand() * (100000 - 1)) + 1;
-			if (!exists($indices{$index}))
-			{
-				my $value = rand();
-				push(@elements, "$index:$value");
-				$indices{$index} = 1;
-			}
-		}
-		my $embedding = "{" . join(",", @elements) . "}/100000";
+		my $embedding = random_sparsevec(int(rand(1001)));
 		$node->safe_psql("postgres", "INSERT INTO tst (v) VALUES ('$embedding');");
 	}
 
+	my $size = $node->safe_psql("postgres", "SELECT pg_total_relation_size('tst_v_idx');");
+	push(@sizes, $size);
+
 	$node->safe_psql("postgres", "DELETE FROM tst WHERE i % 2 = 0;");
 	$node->safe_psql("postgres", "VACUUM tst;");
-	is(1, 1);
 }
+
+cmp_ok($sizes[1], "<=", $sizes[0] * 1.7, "size does not increase too much");
+cmp_ok($sizes[2], "<=", $sizes[0] * 2.2, "size does not increase too much");
 
 done_testing();

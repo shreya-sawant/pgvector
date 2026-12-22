@@ -5,6 +5,13 @@
 
 #include <float.h>
 
+#include "fmgr.h"
+#include "utils/palloc.h"
+
+#if PG_VERSION_NUM < 190000
+#include "storage/shmem.h"		/* for add_size()/mul_size() in some versions */
+#endif
+
 /* We use two types of dispatching: intrinsics and target_clones */
 /* TODO Move to better place */
 #ifndef DISABLE_DISPATCH
@@ -14,6 +21,10 @@
 #elif defined(__x86_64__) && defined(__clang_major__) && __clang_major__ >= 7
 #define USE_DISPATCH
 #elif defined(_M_AMD64) && defined(_MSC_VER) && _MSC_VER >= 1920
+#define USE_DISPATCH
+#elif defined(__aarch64__) && defined(__GNUC__) && __GNUC__ >= 11
+#define USE_DISPATCH
+#elif defined(__aarch64__) && defined(__clang_major__) && __clang_major__ >= 16
 #define USE_DISPATCH
 #endif
 #endif
@@ -26,25 +37,44 @@
 #endif
 #endif
 
+#if (defined(__GNUC__) && __GNUC__ >= 12) || (defined(__clang_major__) && __clang_major__ >= 18)
+#define USE_ARCH_TARGETS
+#endif
+
 /* Apple clang check needed for universal binaries on Mac */
-#if defined(USE_DISPATCH) && (defined(HAVE__GET_CPUID) || defined(__apple_build_version__))
+#if defined(HAVE__GET_CPUID) || defined(__apple_build_version__)
 #define USE__GET_CPUID
 #endif
 
-#if defined(USE_DISPATCH)
-#define HALFVEC_DISPATCH
+#if defined(HAVE_GETAUXVAL)
+#define USE_GETAUXVAL
+#elif defined(__linux__) && defined(__has_include)
+#if __has_include(<sys/auxv.h>)
+#define USE_GETAUXVAL
+#endif
 #endif
 
-/* F16C has better performance than _Float16 (on x86-64) */
-#if defined(__F16C__)
-#define F16C_SUPPORT
-#elif defined(__FLT16_MAX__) && !defined(HALFVEC_DISPATCH) && !defined(__FreeBSD__) && (!defined(__i386__) || defined(__SSE2__))
+#if defined(HAVE_ELF_AUX_INFO)
+#define USE_ELF_AUX_INFO
+#elif defined(__FreeBSD__) && defined(__has_include)
+#if __has_include(<sys/auxv.h>)
+#define USE_ELF_AUX_INFO
+#endif
+#endif
+
+#if defined(__aarch64__) && defined(__has_include)
+#if __has_include(<arm_sve.h>)
+#define USE_SVE
+#endif
+#endif
+
+#if defined(__FLT16_MAX__) && !defined(__FreeBSD__) && (!defined(__i386__) || defined(__SSE2__))
 #define FLT16_SUPPORT
 #endif
 
 #ifdef FLT16_SUPPORT
 #define half _Float16
-#define HALF_MAX FLT16_MAX
+#define HALF_MAX __FLT16_MAX__
 #else
 #define half uint16
 #define HALF_MAX 65504
@@ -52,7 +82,7 @@
 
 #define HALFVEC_MAX_DIM 16000
 
-#define HALFVEC_SIZE(_dim)		(offsetof(HalfVector, x) + sizeof(half)*(_dim))
+#define HALFVEC_SIZE(_dim)		add_size(offsetof(HalfVector, x), mul_size(sizeof(half), _dim))
 #define DatumGetHalfVector(x)	((HalfVector *) PG_DETOAST_DATUM(x))
 #define PG_GETARG_HALFVEC_P(x)	DatumGetHalfVector(PG_GETARG_DATUM(x))
 #define PG_RETURN_HALFVEC_P(x)	PG_RETURN_POINTER(x)

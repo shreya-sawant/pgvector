@@ -10,6 +10,7 @@
 #include "halfvec.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqformat.h"
+#include "sparseutils.h"
 #include "sparsevec.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -24,6 +25,14 @@
 
 #if PG_VERSION_NUM >= 170000
 #include "parser/scansup.h"
+#endif
+
+#if PG_VERSION_NUM >= 190000
+#define palloc_array_checked(type, count) palloc_array(type, count)
+#define repalloc_array_checked(pointer, type, count) repalloc_array(pointer, type, count)
+#else
+#define palloc_array_checked(type, count) ((type *) palloc(mul_size(sizeof(type), count)))
+#define repalloc_array_checked(pointer, type, count) ((type *) repalloc(pointer, mul_size(sizeof(type), count)))
 #endif
 
 typedef struct SparseInputElement
@@ -104,11 +113,9 @@ CheckIndex(int32 *indices, int i, int dim)
 	int32		index = indices[i];
 
 	if (index < 0 || index >= dim)
-	{
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_EXCEPTION),
 				 errmsg("sparsevec index out of bounds")));
-	}
 
 	if (i > 0)
 	{
@@ -128,7 +135,7 @@ CheckIndex(int32 *indices, int i, int dim)
  * Ensure finite element
  */
 static inline void
-CheckElement(float value)
+CheckElement(float value, bool checkZero)
 {
 	if (isnan(value))
 		ereport(ERROR,
@@ -139,6 +146,11 @@ CheckElement(float value)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_EXCEPTION),
 				 errmsg("infinite value not allowed in sparsevec")));
+
+	if (checkZero && value == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_EXCEPTION),
+				 errmsg("binary representation of sparsevec cannot contain zero values")));
 }
 
 /*
@@ -148,7 +160,7 @@ SparseVector *
 InitSparseVector(int dim, int nnz)
 {
 	SparseVector *result;
-	int			size;
+	Size		size;
 
 	size = SPARSEVEC_SIZE(nnz);
 	result = (SparseVector *) palloc0(size);
@@ -157,6 +169,34 @@ InitSparseVector(int dim, int nnz)
 	result->nnz = nnz;
 
 	return result;
+}
+
+/*
+ * Append an element to a sparse vector
+ */
+static inline void
+AppendElement(SparseVector * vec, int i, int32 index, float value)
+{
+	float	   *values = SPARSEVEC_VALUES(vec);
+
+	/* Safety check */
+	if (i < 0 || i >= vec->nnz)
+		elog(ERROR, "index out of bounds");
+
+	CheckElement(value, true);
+
+	vec->indices[i] = index;
+	values[i] = value;
+}
+
+/*
+ * Finish appending to a sparse vector
+ */
+static inline void
+FinishAppend(SparseVector * vec, int i)
+{
+	if (i != vec->nnz)
+		elog(ERROR, "correctness check failed");
 }
 
 #if PG_VERSION_NUM >= 170000
@@ -182,10 +222,10 @@ sparsevec_isspace(char ch)
 static int
 CompareIndices(const void *a, const void *b)
 {
-	if (((SparseInputElement *) a)->index < ((SparseInputElement *) b)->index)
+	if (((const SparseInputElement *) a)->index < ((const SparseInputElement *) b)->index)
 		return -1;
 
-	if (((SparseInputElement *) a)->index > ((SparseInputElement *) b)->index)
+	if (((const SparseInputElement *) a)->index > ((const SparseInputElement *) b)->index)
 		return 1;
 
 	return 0;
@@ -204,28 +244,13 @@ sparsevec_in(PG_FUNCTION_ARGS)
 	char	   *pt = lit;
 	char	   *stringEnd;
 	SparseVector *result;
-	float	   *rvalues;
 	SparseInputElement *elements;
-	int			maxNnz;
+	Size		elementsLength = 0;
+	Size		elementsCapacity = 1;
 	int			nnz = 0;
+	int			j;
 
-	maxNnz = 1;
-	while (*pt != '\0')
-	{
-		if (*pt == ',')
-			maxNnz++;
-
-		pt++;
-	}
-
-	if (maxNnz > SPARSEVEC_MAX_NNZ)
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("sparsevec cannot have more than %d non-zero elements", SPARSEVEC_MAX_NNZ)));
-
-	elements = palloc(maxNnz * sizeof(SparseInputElement));
-
-	pt = lit;
+	elements = palloc_array_checked(SparseInputElement, elementsCapacity);
 
 	while (sparsevec_isspace(*pt))
 		pt++;
@@ -250,10 +275,12 @@ sparsevec_in(PG_FUNCTION_ARGS)
 			long		index;
 			float		value;
 
-			if (nnz == maxNnz)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-						 errmsg("ran out of buffer: \"%s\"", lit)));
+			/* Resize if needed */
+			if (elementsLength == elementsCapacity)
+			{
+				elementsCapacity = mul_size(elementsCapacity, 2);
+				elements = repalloc_array_checked(elements, SparseInputElement, elementsCapacity);
+			}
 
 			while (sparsevec_isspace(*pt))
 				pt++;
@@ -310,16 +337,12 @@ sparsevec_in(PG_FUNCTION_ARGS)
 						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 						 errmsg("\"%s\" is out of range for type sparsevec", pnstrdup(pt, stringEnd - pt))));
 
-			CheckElement(value);
+			CheckElement(value, false);
 
-			/* Do not store zero values */
-			if (value != 0)
-			{
-				/* Convert 1-based numbering (SQL) to 0-based (C) */
-				elements[nnz].index = index - 1;
-				elements[nnz].value = value;
-				nnz++;
-			}
+			/* Convert 1-based numbering (SQL) to 0-based (C) */
+			elements[elementsLength].index = index - 1;
+			elements[elementsLength].value = value;
+			elementsLength++;
 
 			pt = stringEnd;
 
@@ -383,34 +406,47 @@ sparsevec_in(PG_FUNCTION_ARGS)
 	CheckDim(dim);
 	CheckExpectedDim(typmod, dim);
 
-	qsort(elements, nnz, sizeof(SparseInputElement), CompareIndices);
+	qsort(elements, elementsLength, sizeof(SparseInputElement), CompareIndices);
 
-	result = InitSparseVector(dim, nnz);
-	rvalues = SPARSEVEC_VALUES(result);
-	for (int i = 0; i < nnz; i++)
+	/* Check indices and calculate nnz */
+	for (Size i = 0; i < elementsLength; i++)
 	{
-		result->indices[i] = elements[i].index;
-		rvalues[i] = elements[i].value;
+		int32		index = elements[i].index;
 
-		CheckIndex(result->indices, i, dim);
+		if (index < 0 || index >= dim)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("sparsevec index out of bounds")));
+
+		if (i > 0 && index == elements[i - 1].index)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_EXCEPTION),
+					 errmsg("sparsevec indices must not contain duplicates")));
+
+		if (elements[i].value != 0)
+			nnz++;
 	}
+
+	CheckNnz(nnz, dim);
+	result = InitSparseVector(dim, nnz);
+	j = 0;
+	for (Size i = 0; i < elementsLength; i++)
+	{
+		if (elements[i].value != 0)
+		{
+			AppendElement(result, j, elements[i].index, elements[i].value);
+			j++;
+		}
+	}
+
+	FinishAppend(result, j);
 
 	PG_RETURN_POINTER(result);
 }
 
 #define AppendChar(ptr, c) (*(ptr)++ = (c))
 #define AppendFloat(ptr, f) ((ptr) += float_to_shortest_decimal_bufn((f), (ptr)))
-
-#if PG_VERSION_NUM >= 140000
 #define AppendInt(ptr, i) ((ptr) += pg_ltoa((i), (ptr)))
-#else
-#define AppendInt(ptr, i) \
-	do { \
-		pg_ltoa(i, ptr); \
-		while (*ptr != '\0') \
-			ptr++; \
-	} while (0)
-#endif
 
 /*
  * Convert internal representation to textual representation
@@ -427,20 +463,20 @@ sparsevec_out(PG_FUNCTION_ARGS)
 	/*
 	 * Need:
 	 *
-	 * nnz * 10 bytes for index (positive integer)
+	 * nnz * 11 bytes for index (includes sign for extra safety)
 	 *
 	 * nnz bytes for :
 	 *
 	 * nnz * (FLOAT_SHORTEST_DECIMAL_LEN - 1) bytes for
 	 * float_to_shortest_decimal_bufn
 	 *
-	 * nnz - 1 bytes for ,
+	 * max(nnz - 1, 0) bytes for ,
 	 *
-	 * 10 bytes for dimensions
+	 * 11 bytes for dimensions (includes sign for extra safety)
 	 *
 	 * 4 bytes for {, }, /, and \0
 	 */
-	buf = (char *) palloc((11 + FLOAT_SHORTEST_DECIMAL_LEN) * sparsevec->nnz + 13);
+	buf = (char *) palloc(add_size(mul_size(12 + FLOAT_SHORTEST_DECIMAL_LEN, sparsevec->nnz), 15));
 	ptr = buf;
 
 	AppendChar(ptr, '{');
@@ -537,12 +573,7 @@ sparsevec_recv(PG_FUNCTION_ARGS)
 	for (int i = 0; i < nnz; i++)
 	{
 		values[i] = pq_getmsgfloat4(buf);
-		CheckElement(values[i]);
-
-		if (values[i] == 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_EXCEPTION),
-					 errmsg("binary representation of sparsevec cannot contain zero values")));
+		CheckElement(values[i], true);
 	}
 
 	PG_RETURN_POINTER(result);
@@ -560,13 +591,13 @@ sparsevec_send(PG_FUNCTION_ARGS)
 	StringInfoData buf;
 
 	pq_begintypsend(&buf);
-	pq_sendint(&buf, svec->dim, sizeof(int32));
-	pq_sendint(&buf, svec->nnz, sizeof(int32));
-	pq_sendint(&buf, svec->unused, sizeof(int32));
+	pq_sendint32(&buf, svec->dim);
+	pq_sendint32(&buf, svec->nnz);
+	pq_sendint32(&buf, svec->unused);
 
 	/* Binary representation uses zero-based numbering for indices */
 	for (int i = 0; i < svec->nnz; i++)
-		pq_sendint(&buf, svec->indices[i], sizeof(int32));
+		pq_sendint32(&buf, svec->indices[i]);
 
 	for (int i = 0; i < svec->nnz; i++)
 		pq_sendfloat4(&buf, values[i]);
@@ -602,7 +633,6 @@ vector_to_sparsevec(PG_FUNCTION_ARGS)
 	SparseVector *result;
 	int			dim = vec->dim;
 	int			nnz = 0;
-	float	   *values;
 	int			j = 0;
 
 	CheckDim(dim);
@@ -614,21 +644,18 @@ vector_to_sparsevec(PG_FUNCTION_ARGS)
 			nnz++;
 	}
 
+	CheckNnz(nnz, dim);
 	result = InitSparseVector(dim, nnz);
-	values = SPARSEVEC_VALUES(result);
 	for (int i = 0; i < dim; i++)
 	{
 		if (vec->x[i] != 0)
 		{
-			/* Safety check */
-			if (j >= result->nnz)
-				elog(ERROR, "safety check failed");
-
-			result->indices[j] = i;
-			values[j] = vec->x[i];
+			AppendElement(result, j, i, vec->x[i]);
 			j++;
 		}
 	}
+
+	FinishAppend(result, j);
 
 	PG_RETURN_POINTER(result);
 }
@@ -645,7 +672,6 @@ halfvec_to_sparsevec(PG_FUNCTION_ARGS)
 	SparseVector *result;
 	int			dim = vec->dim;
 	int			nnz = 0;
-	float	   *values;
 	int			j = 0;
 
 	CheckDim(dim);
@@ -657,21 +683,18 @@ halfvec_to_sparsevec(PG_FUNCTION_ARGS)
 			nnz++;
 	}
 
+	CheckNnz(nnz, dim);
 	result = InitSparseVector(dim, nnz);
-	values = SPARSEVEC_VALUES(result);
 	for (int i = 0; i < dim; i++)
 	{
 		if (!HalfIsZero(vec->x[i]))
 		{
-			/* Safety check */
-			if (j >= result->nnz)
-				elog(ERROR, "safety check failed");
-
-			result->indices[j] = i;
-			values[j] = HalfToFloat4(vec->x[i]);
+			AppendElement(result, j, i, HalfToFloat4(vec->x[i]));
 			j++;
 		}
 	}
+
+	FinishAppend(result, j);
 
 	PG_RETURN_POINTER(result);
 }
@@ -692,7 +715,6 @@ array_to_sparsevec(PG_FUNCTION_ARGS)
 	Datum	   *elemsp;
 	int			nelemsp;
 	int			nnz = 0;
-	float	   *values;
 	int			j = 0;
 
 	if (ARR_NDIM(array) > 1)
@@ -736,7 +758,7 @@ array_to_sparsevec(PG_FUNCTION_ARGS)
 	else if (ARR_ELEMTYPE(array) == NUMERICOID)
 	{
 		for (int i = 0; i < nelemsp; i++)
-			nnz += IS_NOT_ZERO(DirectFunctionCall1(numeric_float4, elemsp[i]));
+			nnz += IS_NOT_ZERO(DatumGetFloat4(DirectFunctionCall1(numeric_float4, elemsp[i])));
 	}
 	else
 	{
@@ -745,18 +767,14 @@ array_to_sparsevec(PG_FUNCTION_ARGS)
 				 errmsg("unsupported array type")));
 	}
 
+	CheckNnz(nnz, nelemsp);
 	result = InitSparseVector(nelemsp, nnz);
-	values = SPARSEVEC_VALUES(result);
 
 #define PROCESS_ARRAY_ELEM(elem) \
 	do { \
 		float v = (float) (elem); \
 		if (IS_NOT_ZERO(v)) { \
-			/* Safety check */ \
-			if (j >= result->nnz) \
-				elog(ERROR, "safety check failed"); \
-			result->indices[j] = i; \
-			values[j] = v; \
+			AppendElement(result, j, i, v); \
 			j++; \
 		} \
 	} while (0)
@@ -797,62 +815,9 @@ array_to_sparsevec(PG_FUNCTION_ARGS)
 	 */
 	pfree(elemsp);
 
-	if (j != result->nnz)
-		elog(ERROR, "correctness check failed");
-
-	/* Check elements */
-	for (int i = 0; i < result->nnz; i++)
-		CheckElement(values[i]);
+	FinishAppend(result, j);
 
 	PG_RETURN_POINTER(result);
-}
-
-/*
- * Get the L2 squared distance between sparse vectors
- */
-static float
-SparsevecL2SquaredDistance(SparseVector * a, SparseVector * b)
-{
-	float	   *ax = SPARSEVEC_VALUES(a);
-	float	   *bx = SPARSEVEC_VALUES(b);
-	float		distance = 0.0;
-	int			bpos = 0;
-
-	for (int i = 0; i < a->nnz; i++)
-	{
-		int			ai = a->indices[i];
-		int			bi = -1;
-
-		for (int j = bpos; j < b->nnz; j++)
-		{
-			bi = b->indices[j];
-
-			if (ai == bi)
-			{
-				float		diff = ax[i] - bx[j];
-
-				distance += diff * diff;
-			}
-			else if (ai > bi)
-				distance += bx[j] * bx[j];
-
-			/* Update start for next iteration */
-			if (ai >= bi)
-				bpos = j + 1;
-
-			/* Found or passed it */
-			if (bi >= ai)
-				break;
-		}
-
-		if (ai != bi)
-			distance += ax[i] * ax[i];
-	}
-
-	for (int j = bpos; j < b->nnz; j++)
-		distance += bx[j] * bx[j];
-
-	return distance;
 }
 
 /*
@@ -884,42 +849,6 @@ sparsevec_l2_squared_distance(PG_FUNCTION_ARGS)
 	CheckDims(a, b);
 
 	PG_RETURN_FLOAT8((double) SparsevecL2SquaredDistance(a, b));
-}
-
-/*
- * Get the inner product of two sparse vectors
- */
-static float
-SparsevecInnerProduct(SparseVector * a, SparseVector * b)
-{
-	float	   *ax = SPARSEVEC_VALUES(a);
-	float	   *bx = SPARSEVEC_VALUES(b);
-	float		distance = 0.0;
-	int			bpos = 0;
-
-	for (int i = 0; i < a->nnz; i++)
-	{
-		int			ai = a->indices[i];
-
-		for (int j = bpos; j < b->nnz; j++)
-		{
-			int			bi = b->indices[j];
-
-			/* Only update when the same index */
-			if (ai == bi)
-				distance += ax[i] * bx[j];
-
-			/* Update start for next iteration */
-			if (ai >= bi)
-				bpos = j + 1;
-
-			/* Found or passed it */
-			if (bi >= ai)
-				break;
-		}
-	}
-
-	return distance;
 }
 
 /*
@@ -961,26 +890,11 @@ sparsevec_cosine_distance(PG_FUNCTION_ARGS)
 {
 	SparseVector *a = PG_GETARG_SPARSEVEC_P(0);
 	SparseVector *b = PG_GETARG_SPARSEVEC_P(1);
-	float	   *ax = SPARSEVEC_VALUES(a);
-	float	   *bx = SPARSEVEC_VALUES(b);
-	float		norma = 0.0;
-	float		normb = 0.0;
 	double		similarity;
 
 	CheckDims(a, b);
 
-	similarity = SparsevecInnerProduct(a, b);
-
-	/* Auto-vectorized */
-	for (int i = 0; i < a->nnz; i++)
-		norma += ax[i] * ax[i];
-
-	/* Auto-vectorized */
-	for (int i = 0; i < b->nnz; i++)
-		normb += bx[i] * bx[i];
-
-	/* Use sqrt(a * b) over sqrt(a) * sqrt(b) */
-	similarity /= sqrt((double) norma * (double) normb);
+	similarity = SparsevecCosineSimilarity(a, b);
 
 #ifdef _MSC_VER
 	/* /fp:fast may not propagate NaN */
@@ -1006,44 +920,22 @@ sparsevec_l1_distance(PG_FUNCTION_ARGS)
 {
 	SparseVector *a = PG_GETARG_SPARSEVEC_P(0);
 	SparseVector *b = PG_GETARG_SPARSEVEC_P(1);
-	float	   *ax = SPARSEVEC_VALUES(a);
-	float	   *bx = SPARSEVEC_VALUES(b);
-	float		distance = 0.0;
-	int			bpos = 0;
 
 	CheckDims(a, b);
 
-	for (int i = 0; i < a->nnz; i++)
-	{
-		int			ai = a->indices[i];
-		int			bi = -1;
+	PG_RETURN_FLOAT8((double) SparsevecL1Distance(a, b));
+}
 
-		for (int j = bpos; j < b->nnz; j++)
-		{
-			bi = b->indices[j];
+/*
+ * Get the dimensions of a sparse vector
+ */
+FUNCTION_PREFIX PG_FUNCTION_INFO_V1(sparsevec_vector_dims);
+Datum
+sparsevec_vector_dims(PG_FUNCTION_ARGS)
+{
+	SparseVector *a = PG_GETARG_SPARSEVEC_P(0);
 
-			if (ai == bi)
-				distance += fabsf(ax[i] - bx[j]);
-			else if (ai > bi)
-				distance += fabsf(bx[j]);
-
-			/* Update start for next iteration */
-			if (ai >= bi)
-				bpos = j + 1;
-
-			/* Found or passed it */
-			if (bi >= ai)
-				break;
-		}
-
-		if (ai != bi)
-			distance += fabsf(ax[i]);
-	}
-
-	for (int j = bpos; j < b->nnz; j++)
-		distance += fabsf(bx[j]);
-
-	PG_RETURN_FLOAT8((double) distance);
+	PG_RETURN_INT32(a->dim);
 }
 
 /*
@@ -1107,7 +999,6 @@ sparsevec_l2_normalize(PG_FUNCTION_ARGS)
 		if (zeros > 0)
 		{
 			SparseVector *newResult = InitSparseVector(result->dim, result->nnz - zeros);
-			float	   *nx = SPARSEVEC_VALUES(newResult);
 			int			j = 0;
 
 			for (int i = 0; i < result->nnz; i++)
@@ -1115,14 +1006,11 @@ sparsevec_l2_normalize(PG_FUNCTION_ARGS)
 				if (rx[i] == 0)
 					continue;
 
-				/* Safety check */
-				if (j >= newResult->nnz)
-					elog(ERROR, "safety check failed");
-
-				newResult->indices[j] = result->indices[i];
-				nx[j] = rx[i];
+				AppendElement(newResult, j, result->indices[i], rx[i]);
 				j++;
 			}
+
+			FinishAppend(newResult, j);
 
 			pfree(result);
 

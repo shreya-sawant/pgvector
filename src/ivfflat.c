@@ -3,27 +3,37 @@
 #include <float.h>
 
 #include "access/amapi.h"
+#include "access/amvalidate.h"
 #include "access/genam.h"
+#include "access/htup_details.h"
 #include "access/reloptions.h"
+#include "catalog/pg_amop.h"
+#include "catalog/pg_amproc.h"
+#include "catalog/pg_opclass.h"
 #include "commands/progress.h"
 #include "commands/vacuum.h"
 #include "fmgr.h"
 #include "ivfflat.h"
 #include "nodes/pg_list.h"
+#include "optimizer/cost.h"
+#include "utils/catcache.h"
 #include "utils/float.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/regproc.h"
 #include "utils/relcache.h"
 #include "utils/selfuncs.h"
 #include "utils/spccache.h"
+#include "utils/syscache.h"
 #include "vector.h"
 
-#if PG_VERSION_NUM < 150000
-#define MarkGUCPrefixReserved(x) EmitWarningsOnPlaceholders(x)
+#if PG_VERSION_NUM < 180000
+#include "catalog/pg_opfamily.h"
 #endif
 
-int			ivfflat_probes;
-int			ivfflat_iterative_scan;
-int			ivfflat_max_probes;
+int			ivfflat_probes = IVFFLAT_DEFAULT_PROBES;
+int			ivfflat_iterative_scan = IVFFLAT_ITERATIVE_SCAN_OFF;
+int			ivfflat_max_probes = IVFFLAT_MAX_LISTS;
 static relopt_kind ivfflat_relopt_kind;
 
 static const struct config_enum_entry ivfflat_iterative_scan_options[] = {
@@ -31,6 +41,16 @@ static const struct config_enum_entry ivfflat_iterative_scan_options[] = {
 	{"relaxed_order", IVFFLAT_ITERATIVE_SCAN_RELAXED, false},
 	{NULL, 0, false}
 };
+
+/*
+ * Check probes variable
+ */
+static bool
+IvfflatCheckProbes(int *newval, void **extra, GucSource source)
+{
+	/* Reserve zero for possibly disabling index scans in future */
+	return *newval != 0;
+}
 
 /*
  * Initialize index options and variables
@@ -43,17 +63,17 @@ IvfflatInit(void)
 					  IVFFLAT_DEFAULT_LISTS, IVFFLAT_MIN_LISTS, IVFFLAT_MAX_LISTS, AccessExclusiveLock);
 
 	DefineCustomIntVariable("ivfflat.probes", "Sets the number of probes",
-							"Valid range is 1..lists.", &ivfflat_probes,
-							IVFFLAT_DEFAULT_PROBES, IVFFLAT_MIN_LISTS, IVFFLAT_MAX_LISTS, PGC_USERSET, 0, NULL, NULL, NULL);
+							"-1 means use sqrt(lists).", &ivfflat_probes,
+							IVFFLAT_DEFAULT_PROBES, -1, IVFFLAT_MAX_LISTS, PGC_USERSET, GUC_EXPLAIN, IvfflatCheckProbes, NULL, NULL);
 
 	DefineCustomEnumVariable("ivfflat.iterative_scan", "Sets the mode for iterative scans",
 							 NULL, &ivfflat_iterative_scan,
-							 IVFFLAT_ITERATIVE_SCAN_OFF, ivfflat_iterative_scan_options, PGC_USERSET, 0, NULL, NULL, NULL);
+							 IVFFLAT_ITERATIVE_SCAN_OFF, ivfflat_iterative_scan_options, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 
 	/* If this is less than probes, probes is used */
 	DefineCustomIntVariable("ivfflat.max_probes", "Sets the max number of probes for iterative scans",
 							NULL, &ivfflat_max_probes,
-							IVFFLAT_MAX_LISTS, IVFFLAT_MIN_LISTS, IVFFLAT_MAX_LISTS, PGC_USERSET, 0, NULL, NULL, NULL);
+							IVFFLAT_MAX_LISTS, IVFFLAT_MIN_LISTS, IVFFLAT_MAX_LISTS, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("ivfflat");
 }
@@ -88,16 +108,20 @@ ivfflatcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 					Selectivity *indexSelectivity, double *indexCorrelation,
 					double *indexPages)
 {
-	GenericCosts costs;
+	IndexOptInfo *indexInfo = path->indexinfo;
+	GenericCosts costs = {0};
 	int			lists;
 	double		ratio;
 	double		sequentialRatio = 0.5;
 	double		startupPages;
 	double		spc_seq_page_cost;
-	Relation	index;
 
-	/* Never use index without order */
-	if (path->indexorderbys == NIL)
+	/*
+	 * Never use index without order, or when planner expects all tuples are
+	 * needed and seq scans are enabled, since index scans can return less
+	 * tuples (and not all tuples are indexed)
+	 */
+	if (path->indexorderbys == NIL || (root->tuple_fraction <= 0 && enable_seqscan))
 	{
 		*indexStartupCost = get_float8_infinity();
 		*indexTotalCost = get_float8_infinity();
@@ -111,36 +135,42 @@ ivfflatcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		return;
 	}
 
-	MemSet(&costs, 0, sizeof(costs));
-
 	genericcostestimate(root, path, loop_count, &costs);
 
-	index = index_open(path->indexinfo->indexoid, NoLock);
-	IvfflatGetMetaPageInfo(index, &lists, NULL);
-	index_close(index, NoLock);
+	/* Get lists */
+	if (!indexInfo->hypothetical)
+	{
+		Relation	index;
+
+		index = index_open(indexInfo->indexoid, NoLock);
+		IvfflatGetMetaPageInfo(index, &lists, NULL);
+		index_close(index, NoLock);
+	}
+	else
+		lists = IVFFLAT_DEFAULT_LISTS;
 
 	/* Get the ratio of lists that we need to visit */
-	ratio = ((double) ivfflat_probes) / lists;
+	ratio = (double) IvfflatGetProbes(lists) / lists;
 	if (ratio > 1.0)
 		ratio = 1.0;
 
-	get_tablespace_page_costs(path->indexinfo->reltablespace, NULL, &spc_seq_page_cost);
+	get_tablespace_page_costs(indexInfo->reltablespace, NULL, &spc_seq_page_cost);
 
 	/* Change some page cost from random to sequential */
 	costs.indexTotalCost -= sequentialRatio * costs.numIndexPages * (costs.spc_random_page_cost - spc_seq_page_cost);
 
 	/* Startup cost is cost before returning the first row */
-	costs.indexStartupCost = costs.indexTotalCost * ratio;
+	costs.indexStartupCost += (costs.indexTotalCost - costs.indexStartupCost) * ratio;
 
 	/* Adjust cost if needed since TOAST not included in seq scan cost */
 	startupPages = costs.numIndexPages * ratio;
-	if (startupPages > path->indexinfo->rel->pages && ratio < 0.5)
+	if (startupPages > indexInfo->rel->pages && ratio < 0.5)
 	{
 		/* Change rest of page cost from random to sequential */
 		costs.indexStartupCost -= (1 - sequentialRatio) * startupPages * (costs.spc_random_page_cost - spc_seq_page_cost);
 
 		/* Remove cost of extra pages */
-		costs.indexStartupCost -= (startupPages - path->indexinfo->rel->pages) * spc_seq_page_cost;
+		costs.indexStartupCost -= (startupPages - indexInfo->rel->pages) * spc_seq_page_cost;
 	}
 
 	*indexStartupCost = costs.indexStartupCost;
@@ -167,12 +197,202 @@ ivfflatoptions(Datum reloptions, bool validate)
 }
 
 /*
+ * Check whether access method, index, or column has property
+ */
+static bool
+ivfflatproperty(Oid index_oid, int attno, IndexAMProperty prop, const char *propname, bool *res, bool *isnull)
+{
+	if (attno == 0 || prop != AMPROP_DISTANCE_ORDERABLE)
+		return false;
+
+	*res = attno == 1;
+	*isnull = false;
+	return true;
+}
+
+/*
  * Validate catalog entries for the specified operator class
  */
 static bool
 ivfflatvalidate(Oid opclassoid)
 {
-	return true;
+	bool		result = true;
+	HeapTuple	classtup;
+	Form_pg_opclass classform;
+	Oid			opcintype;
+	char	   *opclassname;
+	Oid			opfamilyoid;
+#if PG_VERSION_NUM < 180000
+	HeapTuple	familytup;
+	Form_pg_opfamily familyform;
+#endif
+	char	   *opfamilyname;
+	CatCList   *proclist;
+	CatCList   *oprlist;
+	List	   *grouplist;
+	OpFamilyOpFuncGroup *opclassgroup;
+	ListCell   *lc;
+
+	/* Fetch opclass information */
+	classtup = SearchSysCache1(CLAOID, ObjectIdGetDatum(opclassoid));
+	if (!HeapTupleIsValid(classtup))
+		elog(ERROR, "cache lookup failed for operator class %u", opclassoid);
+	classform = (Form_pg_opclass) GETSTRUCT(classtup);
+	opcintype = classform->opcintype;
+	opclassname = NameStr(classform->opcname);
+
+	/* Fetch opfamily information */
+	opfamilyoid = classform->opcfamily;
+#if PG_VERSION_NUM >= 180000
+	opfamilyname = get_opfamily_name(opfamilyoid, false);
+#else
+	familytup = SearchSysCache1(OPFAMILYOID, ObjectIdGetDatum(opfamilyoid));
+	if (!HeapTupleIsValid(familytup))
+		elog(ERROR, "cache lookup failed for operator family %u", opfamilyoid);
+	familyform = (Form_pg_opfamily) GETSTRUCT(familytup);
+	opfamilyname = NameStr(familyform->opfname);
+#endif
+
+	/* Fetch all operators and support functions of the opfamily */
+	oprlist = SearchSysCacheList1(AMOPSTRATEGY, ObjectIdGetDatum(opfamilyoid));
+	proclist = SearchSysCacheList1(AMPROCNUM, ObjectIdGetDatum(opfamilyoid));
+
+	/* Check individual support functions */
+	for (int i = 0; i < proclist->n_members; i++)
+	{
+		HeapTuple	proctup = &proclist->members[i]->tuple;
+		Form_pg_amproc procform = (Form_pg_amproc) GETSTRUCT(proctup);
+		bool		ok;
+
+		/* Check matching left/right types */
+		if (procform->amproclefttype != procform->amprocrighttype)
+		{
+			ereport(INFO,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("operator family \"%s\" of access method %s contains support function %s with different left and right input types",
+							opfamilyname, "ivfflat",
+							format_procedure(procform->amproc))));
+			result = false;
+		}
+
+		if (procform->amproclefttype != opcintype)
+			continue;
+
+		/* Check procedure numbers and function signatures */
+		switch (procform->amprocnum)
+		{
+			case IVFFLAT_DISTANCE_PROC:
+				ok = check_amproc_signature(procform->amproc, FLOAT8OID, true, 2, 2, opcintype, opcintype);
+				break;
+			case IVFFLAT_NORM_PROC:
+				ok = check_amproc_signature(procform->amproc, FLOAT8OID, true, 1, 1, opcintype);
+				break;
+			case IVFFLAT_KMEANS_DISTANCE_PROC:
+				ok = check_amproc_signature(procform->amproc, FLOAT8OID, true, 2, 2, opcintype, opcintype);
+				break;
+			case IVFFLAT_KMEANS_NORM_PROC:
+				ok = check_amproc_signature(procform->amproc, FLOAT8OID, true, 1, 1, opcintype);
+				break;
+			case IVFFLAT_TYPE_INFO_PROC:
+				ok = check_amproc_signature(procform->amproc, INTERNALOID, true, 1, 1, INTERNALOID);
+				break;
+			default:
+				ereport(INFO,
+						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+						 errmsg("operator family \"%s\" of access method %s contains function %s with invalid support number %d",
+								opfamilyname, "ivfflat",
+								format_procedure(procform->amproc),
+								procform->amprocnum)));
+				result = false;
+				continue;
+		}
+
+		if (!ok)
+		{
+			ereport(INFO,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("operator family \"%s\" of access method %s contains function %s with wrong signature for support number %d",
+							opfamilyname, "ivfflat",
+							format_procedure(procform->amproc),
+							procform->amprocnum)));
+			result = false;
+		}
+	}
+
+	/* Check individual operators */
+	for (int i = 0; i < oprlist->n_members; i++)
+	{
+		HeapTuple	oprtup = &oprlist->members[i]->tuple;
+		Form_pg_amop oprform = (Form_pg_amop) GETSTRUCT(oprtup);
+
+		/* Check strategy number */
+		if (oprform->amopstrategy != 1)
+		{
+			ereport(INFO,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("operator family \"%s\" of access method %s contains operator %s with invalid strategy number %d",
+							opfamilyname, "ivfflat",
+							format_operator(oprform->amopopr),
+							oprform->amopstrategy)));
+			result = false;
+		}
+
+		/* Check sort family */
+		if (oprform->amoppurpose != AMOP_ORDER || !opfamily_can_sort_type(oprform->amopsortfamily, FLOAT8OID))
+		{
+			ereport(INFO,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("operator family \"%s\" of access method %s contains invalid ORDER BY specification for operator %s",
+							opfamilyname, "ivfflat",
+							format_operator(oprform->amopopr))));
+			result = false;
+		}
+
+		/* Check operator signature */
+		if (!check_amop_signature(oprform->amopopr, FLOAT8OID, opcintype, opcintype))
+		{
+			ereport(INFO,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("operator family \"%s\" of access method %s contains operator %s with wrong signature",
+							opfamilyname, "ivfflat",
+							format_operator(oprform->amopopr))));
+			result = false;
+		}
+	}
+
+	grouplist = identify_opfamily_groups(oprlist, proclist);
+	opclassgroup = NULL;
+	foreach(lc, grouplist)
+	{
+		OpFamilyOpFuncGroup *thisgroup = (OpFamilyOpFuncGroup *) lfirst(lc);
+
+		if (thisgroup->lefttype == opcintype &&
+			thisgroup->righttype == opcintype)
+			opclassgroup = thisgroup;
+	}
+
+	/* Check required support functions */
+	for (int i = 1; i <= IVFFLAT_NPROCS; i++)
+	{
+		if (opclassgroup && (opclassgroup->functionset & (((int64) 1) << i)) != 0)
+			continue;
+		if (i == IVFFLAT_NORM_PROC || i == IVFFLAT_KMEANS_NORM_PROC || i == IVFFLAT_TYPE_INFO_PROC)
+			continue;
+		ereport(INFO,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("operator class \"%s\" of access method %s is missing support function %d",
+						opclassname, "hnsw", i)));
+		result = false;
+	}
+
+	ReleaseCatCacheList(proclist);
+	ReleaseCatCacheList(oprlist);
+#if PG_VERSION_NUM < 180000
+	ReleaseSysCache(familytup);
+#endif
+	ReleaseSysCache(classtup);
+
+	return result;
 }
 
 /*
@@ -188,7 +408,7 @@ ivfflathandler(PG_FUNCTION_ARGS)
 	static const IndexAmRoutine amroutine = {
 		.type = T_IndexAmRoutine,
 		.amstrategies = 0,
-		.amsupport = 5,
+		.amsupport = IVFFLAT_NPROCS,
 		.amoptsprocnum = 0,
 		.amcanorder = false,
 		.amcanorderbyop = true,
@@ -196,6 +416,9 @@ ivfflathandler(PG_FUNCTION_ARGS)
 		.amconsistentequality = false,
 		.amconsistentordering = false,
 		.amcanbackward = false,
+#if PG_VERSION_NUM >= 200000
+		.amcanmarkpos = false,
+#endif
 		.amcanunique = false,
 		.amcanmulticol = false,
 		.amoptionalkey = true,
@@ -222,17 +445,26 @@ ivfflathandler(PG_FUNCTION_ARGS)
 		.amcostestimate = ivfflatcostestimate,
 		.amgettreeheight = NULL,
 		.amoptions = ivfflatoptions,
-		.amproperty = NULL,
+		.amproperty = ivfflatproperty,
 		.ambuildphasename = ivfflatbuildphasename,
 		.amvalidate = ivfflatvalidate,
 		.amadjustmembers = NULL,
 		.ambeginscan = ivfflatbeginscan,
 		.amrescan = ivfflatrescan,
+#if PG_VERSION_NUM >= 200000
+		.amgetbatch = NULL,
+		.amunguardbatch = NULL,
+		.amkillitemsbatch = NULL,
+#endif
 		.amgettuple = ivfflatgettuple,
 		.amgetbitmap = NULL,
 		.amendscan = ivfflatendscan,
+#if PG_VERSION_NUM >= 200000
+		.amposreset = NULL,
+#else
 		.ammarkpos = NULL,
 		.amrestrpos = NULL,
+#endif
 		.amestimateparallelscan = NULL,
 		.aminitparallelscan = NULL,
 		.amparallelrescan = NULL,
@@ -245,7 +477,7 @@ ivfflathandler(PG_FUNCTION_ARGS)
 	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
 
 	amroutine->amstrategies = 0;
-	amroutine->amsupport = 5;
+	amroutine->amsupport = IVFFLAT_NPROCS;
 	amroutine->amoptsprocnum = 0;
 	amroutine->amcanorder = false;
 	amroutine->amcanorderbyop = true;
@@ -290,12 +522,10 @@ ivfflathandler(PG_FUNCTION_ARGS)
 	amroutine->amgettreeheight = NULL;
 #endif
 	amroutine->amoptions = ivfflatoptions;
-	amroutine->amproperty = NULL;	/* TODO AMPROP_DISTANCE_ORDERABLE */
+	amroutine->amproperty = ivfflatproperty;
 	amroutine->ambuildphasename = ivfflatbuildphasename;
 	amroutine->amvalidate = ivfflatvalidate;
-#if PG_VERSION_NUM >= 140000
 	amroutine->amadjustmembers = NULL;
-#endif
 	amroutine->ambeginscan = ivfflatbeginscan;
 	amroutine->amrescan = ivfflatrescan;
 	amroutine->amgettuple = ivfflatgettuple;

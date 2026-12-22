@@ -8,9 +8,28 @@
 #include "storage/bufmgr.h"
 #include "utils/relcache.h"
 
+#if PG_VERSION_NUM >= 200000
+#include "commands/progress.h"
+#include "utils/backend_progress.h"
+#endif
+
 #if PG_VERSION_NUM >= 180000
 #define vacuum_delay_point() vacuum_delay_point(false)
 #endif
+
+/*
+ * Update progress
+ */
+static inline void
+UpdateProgress(int64 scannedBlocks, BlockNumber totalBlocks)
+{
+#if PG_VERSION_NUM >= 200000
+	pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE, Min(scannedBlocks, totalBlocks));
+#else
+	if (scannedBlocks == totalBlocks || (scannedBlocks % 1000000 == 0 && scannedBlocks < totalBlocks))
+		ereport(DEBUG1, (errmsg("ivfflat vacuum progress: %.1f%%", 100.0 * Min(scannedBlocks, totalBlocks) / totalBlocks)));
+#endif
+}
 
 /*
  * Bulk delete tuples from the index
@@ -21,10 +40,25 @@ ivfflatbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 {
 	Relation	index = info->index;
 	BlockNumber blkno = IVFFLAT_HEAD_BLKNO;
-	BufferAccessStrategy bas = GetAccessStrategy(BAS_BULKREAD);
+	BufferAccessStrategy bas = info->strategy;
+	BlockNumber totalBlocks = InvalidBlockNumber;	/* avoid compiler warning */
+	int64		scannedBlocks = IVFFLAT_HEAD_BLKNO;
+#if PG_VERSION_NUM >= 200000
+	bool		reportProgress = info->report_progress;
+#else
+	bool		reportProgress = message_level_is_interesting(DEBUG1);
+#endif
 
 	if (stats == NULL)
-		stats = (IndexBulkDeleteResult *) palloc0(sizeof(IndexBulkDeleteResult));
+		stats = palloc0_object(IndexBulkDeleteResult);
+
+	if (reportProgress)
+	{
+		totalBlocks = RelationGetNumberOfBlocks(index);
+#if PG_VERSION_NUM >= 200000
+		pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_TOTAL, totalBlocks);
+#endif
+	}
 
 	/* Iterate over list pages */
 	while (BlockNumberIsValid(blkno))
@@ -54,6 +88,9 @@ ivfflatbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 		blkno = IvfflatPageGetOpaque(cpage)->nextblkno;
 
 		UnlockReleaseBuffer(cbuf);
+
+		if (reportProgress)
+			UpdateProgress(++scannedBlocks, totalBlocks);
 
 		for (coffno = FirstOffsetNumber; coffno <= cmaxoffno; coffno = OffsetNumberNext(coffno))
 		{
@@ -106,7 +143,7 @@ ivfflatbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 
 				/* Set to first free page */
 				/* Must be set before searchPage is updated */
-				if (!BlockNumberIsValid(insertPage) && ndeletable > 0)
+				if (!BlockNumberIsValid(insertPage) && (ndeletable > 0 || maxoffno < FirstOffsetNumber || PageGetFreeSpace(page) >= ItemIdGetLength(PageGetItemId(page, FirstOffsetNumber))))
 					insertPage = searchPage;
 
 				searchPage = IvfflatPageGetOpaque(page)->nextblkno;
@@ -121,6 +158,9 @@ ivfflatbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 					GenericXLogAbort(state);
 
 				UnlockReleaseBuffer(buf);
+
+				if (reportProgress)
+					UpdateProgress(++scannedBlocks, totalBlocks);
 			}
 
 			/*
@@ -136,8 +176,6 @@ ivfflatbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 			}
 		}
 	}
-
-	FreeAccessStrategy(bas);
 
 	return stats;
 }

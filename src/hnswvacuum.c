@@ -6,6 +6,7 @@
 #include "hnsw.h"
 #include "nodes/pg_list.h"
 #include "storage/bufmgr.h"
+#include "storage/freespace.h"
 #include "storage/lmgr.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -14,17 +15,22 @@
 #include "varatt.h"
 #endif
 
+#if PG_VERSION_NUM >= 200000
+#include "commands/progress.h"
+#include "utils/backend_progress.h"
+#endif
+
 #if PG_VERSION_NUM >= 180000
 #define vacuum_delay_point() vacuum_delay_point(false)
 #endif
 
 /*
- * Check if deleted list contains an index TID
+ * Check if deletion list contains an element
  */
 static bool
-DeletedContains(tidhash_hash * deleted, ItemPointer indextid)
+DeletingElement(tidhash_hash * deleting, ItemPointer indextid)
 {
-	return tidhash_lookup(deleted, *indextid) != NULL;
+	return tidhash_lookup(deleting, *indextid) != NULL;
 }
 
 /*
@@ -36,18 +42,14 @@ static void
 RemoveHeapTids(HnswVacuumState * vacuumstate)
 {
 	BlockNumber blkno = HNSW_HEAD_BLKNO;
-	HnswElement highestPoint = &vacuumstate->highestPoint;
+	ItemPointer highestPoint = &vacuumstate->highestPoint;
+	ItemPointer fallbackPoint = &vacuumstate->fallbackPoint;
 	Relation	index = vacuumstate->index;
 	BufferAccessStrategy bas = vacuumstate->bas;
-	HnswElement entryPoint = HnswGetEntryPoint(vacuumstate->index);
 	IndexBulkDeleteResult *stats = vacuumstate->stats;
 
-	/* Store separately since highestPoint.level is uint8 */
 	int			highestLevel = -1;
-
-	/* Initialize highest point */
-	highestPoint->blkno = InvalidBlockNumber;
-	highestPoint->offno = InvalidOffsetNumber;
+	int			fallbackLevel = -1;
 
 	while (BlockNumberIsValid(blkno))
 	{
@@ -75,6 +77,14 @@ RemoveHeapTids(HnswVacuumState * vacuumstate)
 
 			/* Skip neighbor tuples */
 			if (!HnswIsElementTuple(etup))
+				continue;
+
+			/*
+			 * Skip deleted tuples. It is important they are not added to the
+			 * deletion list to avoid false positives in NeedsUpdated and
+			 * ConfirmRepaired.
+			 */
+			if (etup->deleted)
 				continue;
 
 			if (ItemPointerIsValid(&etup->heaptids[0]))
@@ -110,22 +120,33 @@ RemoveHeapTids(HnswVacuumState * vacuumstate)
 
 			if (!ItemPointerIsValid(&etup->heaptids[0]))
 			{
-				ItemPointerData ip;
+				ItemPointerData indextid;
 				bool		found;
 
-				/* Add to deleted list */
-				ItemPointerSet(&ip, blkno, offno);
+				/* Add to deletion list */
+				ItemPointerSet(&indextid, blkno, offno);
 
-				tidhash_insert(vacuumstate->deleted, ip, &found);
+				tidhash_insert(vacuumstate->deleting, indextid, &found);
 				Assert(!found);
 			}
-			else if (etup->level > highestLevel && !(entryPoint != NULL && blkno == entryPoint->blkno && offno == entryPoint->offno))
+			else if (etup->level > highestLevel)
 			{
-				/* Keep track of highest non-entry point */
-				highestPoint->blkno = blkno;
-				highestPoint->offno = offno;
-				highestPoint->level = etup->level;
+				if (ItemPointerIsValid(highestPoint))
+				{
+					/* Current highest point becomes fallback */
+					ItemPointerCopy(highestPoint, fallbackPoint);
+					fallbackLevel = highestLevel;
+				}
+
+				/* Keep track of highest point */
+				ItemPointerSet(highestPoint, blkno, offno);
 				highestLevel = etup->level;
+			}
+			else if (etup->level > fallbackLevel)
+			{
+				/* Keep track of second highest point */
+				ItemPointerSet(fallbackPoint, blkno, offno);
+				fallbackLevel = etup->level;
 			}
 		}
 
@@ -138,6 +159,10 @@ RemoveHeapTids(HnswVacuumState * vacuumstate)
 
 		UnlockReleaseBuffer(buf);
 	}
+
+#ifdef HNSW_MEMORY
+	elog(INFO, "memory: %zu KB", MemoryContextMemAllocated(CurrentMemoryContext, true) / 1024);
+#endif
 }
 
 /*
@@ -156,9 +181,7 @@ NeedsUpdated(HnswVacuumState * vacuumstate, HnswElement element)
 	buf = ReadBufferExtended(index, MAIN_FORKNUM, element->neighborPage, RBM_NORMAL, bas);
 	LockBuffer(buf, BUFFER_LOCK_SHARE);
 	page = BufferGetPage(buf);
-	ntup = (HnswNeighborTuple) PageGetItem(page, PageGetItemId(page, element->neighborOffno));
-
-	Assert(HnswIsNeighborTuple(ntup));
+	ntup = HnswGetNeighborTuple(page, element->neighborOffno);
 
 	/* Check neighbors */
 	for (int i = 0; i < ntup->count; i++)
@@ -168,8 +191,8 @@ NeedsUpdated(HnswVacuumState * vacuumstate, HnswElement element)
 		if (!ItemPointerIsValid(indextid))
 			continue;
 
-		/* Check if in deleted list */
-		if (DeletedContains(vacuumstate->deleted, indextid))
+		/* Check if in deletion list */
+		if (DeletingElement(vacuumstate->deleting, indextid))
 		{
 			needsUpdated = true;
 			break;
@@ -178,13 +201,9 @@ NeedsUpdated(HnswVacuumState * vacuumstate, HnswElement element)
 
 	/* Also update if layer 0 is not full */
 	/* This could indicate too many candidates being deleted during insert */
-	if (!needsUpdated)
-	{
-		/* Keep clang-tidy happy */
-		Assert(ntup->count > 0);
-
+	/* There should always be more than zero indextids, but check for safety */
+	if (!needsUpdated && ntup->count > 0)
 		needsUpdated = !ItemPointerIsValid(&ntup->indextids[ntup->count - 1]);
-	}
 
 	UnlockReleaseBuffer(buf);
 
@@ -208,20 +227,33 @@ RepairGraphElement(HnswVacuumState * vacuumstate, HnswElement element, HnswEleme
 	HnswNeighborTuple ntup = vacuumstate->ntup;
 	Size		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, m);
 	char	   *base = NULL;
+	MemoryContext oldCtx;
 
 	/* Skip if element is entry point */
 	if (entryPoint != NULL && element->blkno == entryPoint->blkno && element->offno == entryPoint->offno)
 		return;
+
+	/* Use memory context */
+	oldCtx = MemoryContextSwitchTo(vacuumstate->repairCtx);
+
+	/* Copy entry point to avoid updating in-place */
+	if (entryPoint != NULL)
+	{
+		HnswElement copy = HnswInitElementFromBlock(entryPoint->blkno, entryPoint->offno);
+
+		copy->level = entryPoint->level;
+		entryPoint = copy;
+	}
 
 	/* Init fields */
 	HnswInitNeighbors(base, element, m, NULL);
 	element->heaptidsLength = 0;
 
 	/* Find neighbors for element, skipping itself */
-	HnswFindElementNeighbors(base, element, entryPoint, index, support, m, efConstruction, true);
+	HnswFindElementNeighbors(base, element, entryPoint, index, support, m, efConstruction, true, true);
 
 	/* Zero memory for each element */
-	MemSet(ntup, 0, HNSW_TUPLE_ALLOC_SIZE);
+	memset(ntup, 0, HNSW_TUPLE_ALLOC_SIZE);
 
 	/* Update neighbor tuple */
 	/* Do this before getting page to minimize locking */
@@ -242,7 +274,26 @@ RepairGraphElement(HnswVacuumState * vacuumstate, HnswElement element, HnswEleme
 	UnlockReleaseBuffer(buf);
 
 	/* Update neighbors */
-	HnswUpdateNeighborsOnDisk(index, support, element, m, true, false);
+	HnswUpdateNeighborsOnDisk(index, support, element, m, false);
+
+	/* Reset pointer for safety */
+	HnswPtrStore(base, element->neighbors, (HnswNeighborArrayPtr *) NULL);
+
+	/* Reset memory context */
+	MemoryContextSwitchTo(oldCtx);
+	MemoryContextReset(vacuumstate->repairCtx);
+}
+
+/*
+ * Try to initialize an element from an index TID
+ */
+static HnswElement
+TryElementFromTid(ItemPointer tid)
+{
+	if (!ItemPointerIsValid(tid))
+		return NULL;
+
+	return HnswInitElementFromBlock(ItemPointerGetBlockNumber(tid), ItemPointerGetOffsetNumber(tid));
 }
 
 /*
@@ -253,12 +304,16 @@ RepairGraphEntryPoint(HnswVacuumState * vacuumstate)
 {
 	Relation	index = vacuumstate->index;
 	HnswSupport *support = &vacuumstate->support;
-	HnswElement highestPoint = &vacuumstate->highestPoint;
+	HnswElement highestPoint;
+	bool		highestPointLoaded = false;
 	HnswElement entryPoint;
-	MemoryContext oldCtx = MemoryContextSwitchTo(vacuumstate->tmpCtx);
+	MemoryContext oldCtx;
 
-	if (!BlockNumberIsValid(highestPoint->blkno))
-		highestPoint = NULL;
+	/* Use memory context */
+	oldCtx = MemoryContextSwitchTo(vacuumstate->tmpCtx);
+
+	/* Convert TID to element if valid */
+	highestPoint = TryElementFromTid(&vacuumstate->highestPoint);
 
 	/*
 	 * Repair graph for highest non-entry point. Highest point may be outdated
@@ -269,12 +324,23 @@ RepairGraphEntryPoint(HnswVacuumState * vacuumstate)
 		/* Get a shared lock */
 		LockPage(index, HNSW_UPDATE_LOCK, ShareLock);
 
-		/* Load element */
-		HnswLoadElement(highestPoint, NULL, NULL, index, support, true, NULL);
+		/* Get latest entry point */
+		entryPoint = HnswGetEntryPoint(index);
 
-		/* Repair if needed */
-		if (NeedsUpdated(vacuumstate, highestPoint))
-			RepairGraphElement(vacuumstate, highestPoint, HnswGetEntryPoint(index));
+		/* Use fallback point if highest point is entry point */
+		if (entryPoint != NULL && entryPoint->blkno == highestPoint->blkno && entryPoint->offno == highestPoint->offno)
+			highestPoint = TryElementFromTid(&vacuumstate->fallbackPoint);
+
+		if (highestPoint != NULL)
+		{
+			/* Load element */
+			HnswLoadElement(highestPoint, NULL, NULL, index, support, true);
+			highestPointLoaded = true;
+
+			/* Repair if needed */
+			if (NeedsUpdated(vacuumstate, highestPoint))
+				RepairGraphElement(vacuumstate, highestPoint, entryPoint);
+		}
 
 		/* Release lock */
 		UnlockPage(index, HNSW_UPDATE_LOCK, ShareLock);
@@ -292,7 +358,11 @@ RepairGraphEntryPoint(HnswVacuumState * vacuumstate)
 
 		ItemPointerSet(&epData, entryPoint->blkno, entryPoint->offno);
 
-		if (DeletedContains(vacuumstate->deleted, &epData))
+		/* Ensure highest point is loaded for level */
+		if (highestPoint != NULL && !highestPointLoaded)
+			elog(ERROR, "highest point not loaded");
+
+		if (DeletingElement(vacuumstate->deleting, &epData))
 		{
 			/*
 			 * Replace the entry point with the highest point. If highest
@@ -308,16 +378,10 @@ RepairGraphEntryPoint(HnswVacuumState * vacuumstate)
 			 * is outdated, this can remove connections at higher levels in
 			 * the graph until they are repaired, but this should be fine.
 			 */
-			HnswLoadElement(entryPoint, NULL, NULL, index, support, true, NULL);
+			HnswLoadElement(entryPoint, NULL, NULL, index, support, true);
 
 			if (NeedsUpdated(vacuumstate, entryPoint))
-			{
-				/* Reset neighbors from previous update */
-				if (highestPoint != NULL)
-					HnswPtrStore((char *) NULL, highestPoint->neighbors, (HnswNeighborArrayPtr *) NULL);
-
 				RepairGraphElement(vacuumstate, entryPoint, highestPoint);
-			}
 		}
 	}
 
@@ -330,6 +394,22 @@ RepairGraphEntryPoint(HnswVacuumState * vacuumstate)
 }
 
 /*
+ * Update progress
+ *
+ * No need to update total blocks since new blocks are quick
+ */
+static inline void
+UpdateProgress(int64 scannedBlocks, BlockNumber totalBlocks)
+{
+#if PG_VERSION_NUM >= 200000
+	pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE, Min(scannedBlocks, totalBlocks));
+#else
+	if (scannedBlocks == totalBlocks || (scannedBlocks % 1000 == 0 && scannedBlocks < totalBlocks))
+		ereport(DEBUG1, (errmsg("hnsw vacuum progress: %.1f%%", 100.0 * Min(scannedBlocks, totalBlocks) / totalBlocks)));
+#endif
+}
+
+/*
  * Repair graph for all elements
  */
 static void
@@ -338,6 +418,13 @@ RepairGraph(HnswVacuumState * vacuumstate)
 	Relation	index = vacuumstate->index;
 	BufferAccessStrategy bas = vacuumstate->bas;
 	BlockNumber blkno = HNSW_HEAD_BLKNO;
+	BlockNumber totalBlocks = InvalidBlockNumber;	/* avoid compiler warning */
+	int64		scannedBlocks = HNSW_HEAD_BLKNO;
+#if PG_VERSION_NUM >= 200000
+	bool		reportProgress = vacuumstate->info->report_progress;
+#else
+	bool		reportProgress = message_level_is_interesting(DEBUG1);
+#endif
 
 	/*
 	 * Wait for inserts to complete. Inserts before this point may have
@@ -348,6 +435,14 @@ RepairGraph(HnswVacuumState * vacuumstate)
 
 	/* Repair entry point first */
 	RepairGraphEntryPoint(vacuumstate);
+
+	if (reportProgress)
+	{
+		totalBlocks = RelationGetNumberOfBlocks(index);
+#if PG_VERSION_NUM >= 200000
+		pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_TOTAL, totalBlocks);
+#endif
+	}
 
 	while (BlockNumberIsValid(blkno))
 	{
@@ -376,6 +471,10 @@ RepairGraph(HnswVacuumState * vacuumstate)
 
 			/* Skip neighbor tuples */
 			if (!HnswIsElementTuple(etup))
+				continue;
+
+			/* Skip deleted tuples */
+			if (etup->deleted)
 				continue;
 
 			/* Skip updating neighbors if being deleted */
@@ -441,6 +540,202 @@ RepairGraph(HnswVacuumState * vacuumstate)
 		/* Reset memory context */
 		MemoryContextSwitchTo(oldCtx);
 		MemoryContextReset(vacuumstate->tmpCtx);
+
+		/* Update progress */
+		if (reportProgress)
+			UpdateProgress(++scannedBlocks, totalBlocks);
+	}
+}
+
+/*
+ * Repair deleting neighbors
+ */
+static void
+RepairDeletingNeighbors(HnswVacuumState * vacuumstate, ItemPointer neighbortid)
+{
+	Relation	index = vacuumstate->index;
+	BufferAccessStrategy bas = vacuumstate->bas;
+	Buffer		nbuf;
+	Page		npage;
+	GenericXLogState *state;
+	HnswNeighborTuple ntup;
+
+	nbuf = ReadBufferExtended(index, MAIN_FORKNUM, ItemPointerGetBlockNumber(neighbortid), RBM_NORMAL, bas);
+	LockBuffer(nbuf, BUFFER_LOCK_EXCLUSIVE);
+	state = GenericXLogStart(index);
+	npage = GenericXLogRegisterBuffer(state, nbuf, 0);
+	ntup = (HnswNeighborTuple) PageGetItem(npage, PageGetItemId(npage, ItemPointerGetOffsetNumber(neighbortid)));
+
+	/*
+	 * Clear neighbors, which effectively marks the tuple as deleted for
+	 * resumed iterative scans
+	 */
+	for (int i = 0; i < ntup->count; i++)
+		ItemPointerSetInvalid(&ntup->indextids[i]);
+
+	/*
+	 * We modified the tuple in place, no need to call PageIndexTupleOverwrite
+	 */
+
+	/* Commit */
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(nbuf);
+}
+
+/*
+ * Repair deleting
+ *
+ * This is necessary to avoid errors with resumed iterative scans
+ *
+ * This is done after repairing the graph so the graph stays connected during repair
+ */
+static void
+RepairDeleting(HnswVacuumState * vacuumstate)
+{
+	Relation	index = vacuumstate->index;
+	BufferAccessStrategy bas = vacuumstate->bas;
+	BlockNumber blkno = HNSW_HEAD_BLKNO;
+
+	/*
+	 * Wait for inserts and index scans to complete. Inserts and scans started
+	 * before this point may visit tuples about to be deleted. Inserts and
+	 * scans started after this point will not, since the graph has been
+	 * repaired. However, resumed iterative scans may still visit.
+	 */
+	LockPage(index, HNSW_UPDATE_LOCK, ExclusiveLock);
+	UnlockPage(index, HNSW_UPDATE_LOCK, ExclusiveLock);
+
+	LockPage(index, HNSW_SCAN_LOCK, ExclusiveLock);
+	UnlockPage(index, HNSW_SCAN_LOCK, ExclusiveLock);
+
+	while (BlockNumberIsValid(blkno))
+	{
+		Buffer		buf;
+		Page		page;
+		OffsetNumber offno;
+		OffsetNumber maxoffno;
+		ItemPointerData neighbortids[MaxOffsetNumber];
+		int			neighbortidsLength = 0;
+
+		vacuum_delay_point();
+
+		buf = ReadBufferExtended(index, MAIN_FORKNUM, blkno, RBM_NORMAL, bas);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		page = BufferGetPage(buf);
+		maxoffno = PageGetMaxOffsetNumber(page);
+
+		/* Load items into memory to minimize locking */
+		for (offno = FirstOffsetNumber; offno <= maxoffno; offno = OffsetNumberNext(offno))
+		{
+			HnswElementTuple etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, offno));
+			ItemPointer neighbortid;
+
+			/* Skip neighbor tuples */
+			if (!HnswIsElementTuple(etup))
+				continue;
+
+			/* Skip deleted tuples */
+			if (etup->deleted)
+				continue;
+
+			/* Skip live tuples */
+			if (ItemPointerIsValid(&etup->heaptids[0]))
+				continue;
+
+			/* Get neighbor TID */
+			neighbortid = &neighbortids[neighbortidsLength++];
+			ItemPointerCopy(&etup->neighbortid, neighbortid);
+		}
+
+		blkno = HnswPageGetOpaque(page)->nextblkno;
+
+		UnlockReleaseBuffer(buf);
+
+		for (int i = 0; i < neighbortidsLength; i++)
+			RepairDeletingNeighbors(vacuumstate, &neighbortids[i]);
+	}
+}
+
+/*
+ * Confirm graph was repaired
+ */
+static void
+ConfirmRepaired(HnswVacuumState * vacuumstate)
+{
+	BlockNumber blkno = HNSW_HEAD_BLKNO;
+	Relation	index = vacuumstate->index;
+	BufferAccessStrategy bas = vacuumstate->bas;
+
+	while (BlockNumberIsValid(blkno))
+	{
+		Buffer		buf;
+		Page		page;
+		OffsetNumber offno;
+		OffsetNumber maxoffno;
+
+		vacuum_delay_point();
+
+		buf = ReadBufferExtended(index, MAIN_FORKNUM, blkno, RBM_NORMAL, bas);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		page = BufferGetPage(buf);
+		maxoffno = PageGetMaxOffsetNumber(page);
+
+		/* Iterate over nodes */
+		for (offno = FirstOffsetNumber; offno <= maxoffno; offno = OffsetNumberNext(offno))
+		{
+			HnswElementTuple etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, offno));
+			HnswNeighborTuple ntup;
+			Buffer		nbuf;
+			Page		npage;
+			BlockNumber neighborPage;
+			OffsetNumber neighborOffno;
+
+			/* Skip neighbor tuples */
+			if (!HnswIsElementTuple(etup))
+				continue;
+
+			/* Skip deleted tuples */
+			if (etup->deleted)
+				continue;
+
+			/* Get neighbor page */
+			neighborPage = ItemPointerGetBlockNumber(&etup->neighbortid);
+			neighborOffno = ItemPointerGetOffsetNumber(&etup->neighbortid);
+
+			if (neighborPage == blkno)
+			{
+				nbuf = buf;
+				npage = page;
+			}
+			else
+			{
+				nbuf = ReadBufferExtended(index, MAIN_FORKNUM, neighborPage, RBM_NORMAL, bas);
+				LockBuffer(nbuf, BUFFER_LOCK_SHARE);
+				npage = BufferGetPage(nbuf);
+			}
+
+			ntup = (HnswNeighborTuple) PageGetItem(npage, PageGetItemId(npage, neighborOffno));
+
+			/* Check neighbors */
+			for (int i = 0; i < ntup->count; i++)
+			{
+				ItemPointer indextid = &ntup->indextids[i];
+
+				if (!ItemPointerIsValid(indextid))
+					continue;
+
+				/* Check if in deletion list */
+				if (DeletingElement(vacuumstate->deleting, indextid))
+					elog(ERROR, "hnsw graph not repaired");
+			}
+
+			if (nbuf != buf)
+				UnlockReleaseBuffer(nbuf);
+		}
+
+		blkno = HnswPageGetOpaque(page)->nextblkno;
+
+		UnlockReleaseBuffer(buf);
 	}
 }
 
@@ -454,12 +749,9 @@ MarkDeleted(HnswVacuumState * vacuumstate)
 	BlockNumber insertPage = InvalidBlockNumber;
 	Relation	index = vacuumstate->index;
 	BufferAccessStrategy bas = vacuumstate->bas;
+	bool		useFsm = HnswGetTypeInfo(index)->useFsm;
 
-	/*
-	 * Wait for index scans to complete. Scans before this point may contain
-	 * tuples about to be deleted. Scans after this point will not, since the
-	 * graph has been repaired.
-	 */
+	/* Wait for iterative scan batch to complete */
 	LockPage(index, HNSW_SCAN_LOCK, ExclusiveLock);
 	UnlockPage(index, HNSW_SCAN_LOCK, ExclusiveLock);
 
@@ -505,7 +797,7 @@ MarkDeleted(HnswVacuumState * vacuumstate)
 			if (etup->deleted)
 			{
 				/* Set to first free page */
-				if (!BlockNumberIsValid(insertPage))
+				if (!useFsm && !BlockNumberIsValid(insertPage))
 					insertPage = blkno;
 
 				continue;
@@ -561,7 +853,7 @@ MarkDeleted(HnswVacuumState * vacuumstate)
 				UnlockReleaseBuffer(nbuf);
 
 			/* Set to first free page */
-			if (!BlockNumberIsValid(insertPage))
+			if (!useFsm && !BlockNumberIsValid(insertPage))
 				insertPage = blkno;
 
 			/* Prepare new xlog */
@@ -569,11 +861,24 @@ MarkDeleted(HnswVacuumState * vacuumstate)
 			page = GenericXLogRegisterBuffer(state, buf, 0);
 		}
 
+		if (useFsm)
+		{
+			/* Update free space map */
+			HnswRecordPageWithFreeSpace(index, blkno, page, vacuumstate->m);
+
+			/* Set to last page */
+			insertPage = blkno;
+		}
+
 		blkno = HnswPageGetOpaque(page)->nextblkno;
 
 		GenericXLogAbort(state);
 		UnlockReleaseBuffer(buf);
 	}
+
+	/* Ensure increases in free space become visible */
+	if (useFsm)
+		FreeSpaceMapVacuum(index);
 
 	/* Update insert page last, after everything has been marked as deleted */
 	HnswUpdateMetaPage(index, 0, NULL, insertPage, MAIN_FORKNUM, false);
@@ -588,26 +893,32 @@ InitVacuumState(HnswVacuumState * vacuumstate, IndexVacuumInfo *info, IndexBulkD
 	Relation	index = info->index;
 
 	if (stats == NULL)
-		stats = (IndexBulkDeleteResult *) palloc0(sizeof(IndexBulkDeleteResult));
+		stats = palloc0_object(IndexBulkDeleteResult);
 
 	vacuumstate->index = index;
+	vacuumstate->info = info;
 	vacuumstate->stats = stats;
 	vacuumstate->callback = callback;
 	vacuumstate->callback_state = callback_state;
 	vacuumstate->efConstruction = HnswGetEfConstruction(index);
-	vacuumstate->bas = GetAccessStrategy(BAS_BULKREAD);
+	vacuumstate->bas = info->strategy;
 	vacuumstate->ntup = palloc0(HNSW_TUPLE_ALLOC_SIZE);
+	ItemPointerSetInvalid(&vacuumstate->highestPoint);
+	ItemPointerSetInvalid(&vacuumstate->fallbackPoint);
 	vacuumstate->tmpCtx = AllocSetContextCreate(CurrentMemoryContext,
 												"Hnsw vacuum temporary context",
 												ALLOCSET_DEFAULT_SIZES);
+	vacuumstate->repairCtx = AllocSetContextCreate(CurrentMemoryContext,
+												   "Hnsw vacuum repair context",
+												   ALLOCSET_DEFAULT_SIZES);
 
 	HnswInitSupport(&vacuumstate->support, index);
 
 	/* Get m from metapage */
-	HnswGetMetaPageInfo(index, &vacuumstate->m, NULL);
+	HnswGetMetaPageInfo(index, &vacuumstate->m, NULL, NULL);
 
 	/* Create hash table */
-	vacuumstate->deleted = tidhash_create(CurrentMemoryContext, 256, NULL);
+	vacuumstate->deleting = tidhash_create(CurrentMemoryContext, 256, NULL);
 }
 
 /*
@@ -616,10 +927,10 @@ InitVacuumState(HnswVacuumState * vacuumstate, IndexVacuumInfo *info, IndexBulkD
 static void
 FreeVacuumState(HnswVacuumState * vacuumstate)
 {
-	tidhash_destroy(vacuumstate->deleted);
-	FreeAccessStrategy(vacuumstate->bas);
+	tidhash_destroy(vacuumstate->deleting);
 	pfree(vacuumstate->ntup);
 	MemoryContextDelete(vacuumstate->tmpCtx);
+	MemoryContextDelete(vacuumstate->repairCtx);
 }
 
 /*
@@ -634,13 +945,19 @@ hnswbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 	InitVacuumState(&vacuumstate, info, stats, callback, callback_state);
 
 	/* Pass 1: Remove heap TIDs */
-	RemoveHeapTids(&vacuumstate);
+	HnswBench("RemoveHeapTids", RemoveHeapTids(&vacuumstate));
 
 	/* Pass 2: Repair graph */
-	RepairGraph(&vacuumstate);
+	HnswBench("RepairGraph", RepairGraph(&vacuumstate));
 
-	/* Pass 3: Mark as deleted */
-	MarkDeleted(&vacuumstate);
+	/* Pass 3: Repair deleting */
+	HnswBench("RepairDeleting", RepairDeleting(&vacuumstate));
+
+	/* Pass 4: Confirm repaired */
+	HnswBench("ConfirmRepaired", ConfirmRepaired(&vacuumstate));
+
+	/* Pass 5: Mark as deleted */
+	HnswBench("MarkDeleted", MarkDeleted(&vacuumstate));
 
 	FreeVacuumState(&vacuumstate);
 
