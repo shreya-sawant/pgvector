@@ -136,7 +136,7 @@ jobs:
       - uses: uraimo/run-on-arch-action@v2
         with:
           arch: s390x
-          distro: debian_latest
+          distro: debian_bookworm
           githubToken: ${{ github.token }}
           install: |
             apt-get update -q -y
